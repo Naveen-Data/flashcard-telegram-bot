@@ -4,10 +4,15 @@ Mounted as custom routes rather than a second service: nginx already terminates
 TLS and proxies everything on this host to port 8811, so this costs no new
 systemd unit, port, firewall rule, or dependency.
 """
+import json
+from urllib.parse import urlencode, urlsplit
+
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from studybot import db
+from studybot.db import auth as auth_db
+from studybot.mcp.auth import OAuthConfig
 from studybot.review import apply_review, card_payload
 
 INDEX = """<!doctype html>
@@ -166,11 +171,196 @@ go('review');
 </script></body></html>"""
 
 
-def register(server) -> None:
+def register(server, oauth_config: OAuthConfig | None = None) -> None:
     """Attach the web app to an MCPServer's Starlette app."""
+
+    def token_response(payload: dict, status_code: int = 200) -> Response:
+        return JSONResponse(payload, status_code=status_code,
+                            headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     def chat_id():
         return db.get_registered_chat_id()
+
+    @server.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+    async def oauth_metadata(request: Request) -> Response:
+        if oauth_config is None:
+            return JSONResponse({"error": "OAuth is not configured"}, status_code=503)
+        issuer = oauth_config.issuer_url
+        return JSONResponse({
+            "issuer": issuer,
+            "authorization_endpoint": issuer + "/oauth/authorize",
+            "token_endpoint": issuer + "/oauth/token",
+            "registration_endpoint": issuer + "/oauth/register",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "scopes_supported": [oauth_config.required_scope, "offline_access"],
+            "client_id_metadata_document_supported": False,
+        })
+
+    @server.custom_route("/oauth/register", methods=["POST"])
+    async def oauth_register(request: Request) -> Response:
+        if oauth_config is None:
+            return JSONResponse({"error": "server_error"}, status_code=503)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("client metadata must be a JSON object")
+            if body.get("token_endpoint_auth_method", "none") != "none":
+                return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+            client = auth_db.register_oauth_client(body.get("client_name", "MCP client"), body.get("redirect_uris", []))
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            return JSONResponse({"error": "invalid_client_metadata", "error_description": str(exc)}, status_code=400)
+        return JSONResponse(client, status_code=201)
+
+    @server.custom_route("/oauth/authorize", methods=["GET"])
+    async def oauth_authorize(request: Request) -> Response:
+        if oauth_config is None:
+            return JSONResponse({"error": "server_error"}, status_code=503)
+        params = request.query_params
+        client = auth_db.get_oauth_client(params.get("client_id", ""))
+        redirect_uri = params.get("redirect_uri", "")
+        if client is None or redirect_uri not in client["redirect_uris"]:
+            return JSONResponse({"error": "invalid_request", "error_description": "Unknown client or redirect URI"}, status_code=400)
+        if params.get("response_type") != "code":
+            return JSONResponse({"error": "unsupported_response_type"}, status_code=400)
+        if params.get("code_challenge_method") != "S256" or not params.get("code_challenge"):
+            return JSONResponse({"error": "invalid_request", "error_description": "PKCE S256 is required"}, status_code=400)
+        if not params.get("state"):
+            return JSONResponse({"error": "invalid_request", "error_description": "state is required"}, status_code=400)
+        if params.get("resource") != oauth_config.resource_url:
+            return JSONResponse({"error": "invalid_target", "error_description": "Resource does not match this MCP server"}, status_code=400)
+        scopes = params.get("scope", "").split()
+        if oauth_config.required_scope not in scopes or set(scopes) - {oauth_config.required_scope, "offline_access"}:
+            return JSONResponse({"error": "invalid_scope"}, status_code=400)
+        auth_db.touch_oauth_client(client["client_id"])
+        request_id = auth_db.create_authorization_request(
+            client["client_id"], redirect_uri, params.get("state", ""),
+            params["code_challenge"], oauth_config.resource_url, scopes,
+        )
+        return RedirectResponse(oauth_config.consent_url + "/oauth/consent?" + urlencode({"request_id": request_id}), status_code=302)
+
+    @server.custom_route("/oauth/token", methods=["POST"])
+    async def oauth_token(request: Request) -> Response:
+        if oauth_config is None:
+            return token_response({"error": "server_error"}, status_code=503)
+        form = await request.form()
+        grant_type = form.get("grant_type", "")
+        client_id = str(form.get("client_id", ""))
+        resource = str(form.get("resource", ""))
+        if auth_db.get_oauth_client(client_id) is None:
+            return token_response({"error": "invalid_client"}, status_code=400)
+        if resource != oauth_config.resource_url:
+            return token_response({"error": "invalid_target"}, status_code=400)
+        if grant_type == "authorization_code":
+            result = auth_db.redeem_authorization_code(
+                str(form.get("code", "")), client_id, str(form.get("redirect_uri", "")),
+                str(form.get("code_verifier", "")), resource,
+            )
+            if result is None:
+                return token_response({"error": "invalid_grant"}, status_code=400)
+            try:
+                tokens = auth_db.issue_tokens(result["user_id"], client_id, resource, result["scope"])
+            except ValueError:
+                return token_response({"error": "invalid_grant"}, status_code=400)
+            return token_response(tokens)
+        if grant_type == "refresh_token":
+            tokens = auth_db.refresh_tokens(
+                str(form.get("refresh_token", "")), client_id, resource,
+                str(form.get("scope", "")) or None,
+            )
+            if tokens is None:
+                return token_response({"error": "invalid_grant"}, status_code=400)
+            return token_response(tokens)
+        return token_response({"error": "unsupported_grant_type"}, status_code=400)
+
+    @server.custom_route("/api/auth/register", methods=["POST"])
+    async def auth_register(request: Request) -> Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid registration details"}, status_code=400)
+        try:
+            token = auth_db.register_owner(body.get("username", ""), body.get("password", ""), body.get("bootstrap_key", ""))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        return token_response({"token": token}, status_code=201)
+
+    @server.custom_route("/api/auth/login", methods=["POST"])
+    async def auth_login(request: Request) -> Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid credentials"}, status_code=400)
+        token = auth_db.login(body.get("username", ""), body.get("password", ""))
+        if token is None:
+            return JSONResponse({"error": "invalid username or password"}, status_code=401)
+        return token_response({"token": token})
+
+    @server.custom_route("/api/auth/logout", methods=["POST"])
+    async def auth_logout(request: Request) -> Response:
+        auth_header = request.headers.get("authorization", "")
+        auth_db.logout(auth_header[7:] if auth_header.startswith("Bearer ") else "")
+        return JSONResponse({"ok": True})
+
+    @server.custom_route("/api/tokens", methods=["GET"])
+    async def list_tokens(request: Request) -> Response:
+        return JSONResponse(auth_db.list_api_tokens(request.state.study_user_id))
+
+    @server.custom_route("/api/tokens", methods=["POST"])
+    async def create_token(request: Request) -> Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "name is required"}, status_code=400)
+        try:
+            return token_response(auth_db.create_api_token(request.state.study_user_id, body.get("name", "")), status_code=201)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @server.custom_route("/api/tokens/{token_id}", methods=["DELETE"])
+    async def delete_token(request: Request) -> Response:
+        try:
+            token_id = int(request.path_params["token_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid token id"}, status_code=400)
+        if not auth_db.revoke_api_token(request.state.study_user_id, token_id):
+            return JSONResponse({"error": "token not found"}, status_code=404)
+        return JSONResponse({"ok": True})
+
+    @server.custom_route("/api/oauth/requests/{request_id}", methods=["GET"])
+    async def oauth_request_details(request: Request) -> Response:
+        row = auth_db.get_authorization_request(request.path_params["request_id"])
+        if row is None:
+            return JSONResponse({"error": "authorization request expired or unavailable"}, status_code=404)
+        return JSONResponse({"client_name": row["client_name"], "scope": row["scope"].split(),
+                             "resource": row["resource"],
+                             "redirect_host": urlsplit(row["redirect_uri"]).hostname or "unknown"})
+
+    @server.custom_route("/api/oauth/requests/{request_id}/decision", methods=["POST"])
+    async def oauth_request_decision(request: Request) -> Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid decision"}, status_code=400)
+        result = auth_db.decide_authorization_request(
+            request.state.study_user_id, request.path_params["request_id"], body.get("approved") is True,
+        )
+        if result is None:
+            return JSONResponse({"error": "authorization request expired or already handled"}, status_code=409)
+        details = json.loads(result)
+        query = {"state": details["state"]}
+        query.update({key: value for key, value in details.items() if key in ("code", "error")})
+        redirect_uri = details["redirect_uri"]
+        separator = "&" if "?" in redirect_uri else "?"
+        return token_response({"redirect_url": redirect_uri + separator + urlencode(query)})
+
+    @server.custom_route("/api/oauth/clients", methods=["GET"])
+    async def oauth_clients(request: Request) -> Response:
+        return JSONResponse(auth_db.list_oauth_clients(request.state.study_user_id))
+
+    @server.custom_route("/api/oauth/clients/{client_id}", methods=["DELETE"])
+    async def revoke_oauth_client(request: Request) -> Response:
+        if not auth_db.revoke_oauth_client(request.state.study_user_id, request.path_params["client_id"]):
+            return JSONResponse({"error": "client grant not found"}, status_code=404)
+        return JSONResponse({"ok": True})
 
     @server.custom_route("/app", methods=["GET"])
     async def index(request: Request) -> Response:

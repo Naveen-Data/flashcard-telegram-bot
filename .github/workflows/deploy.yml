@@ -14,12 +14,22 @@ jobs:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
-          envs: TELEGRAM_BOT_TOKEN,MCP_HOST,WEB_ALLOWED_ORIGINS
+          envs: TELEGRAM_BOT_TOKEN,MCP_HOST,WEB_ALLOWED_ORIGINS,MCP_OAUTH_ISSUER_URL,MCP_OAUTH_RESOURCE_URL,MCP_OAUTH_REQUIRED_SCOPE,STUDYBOT_WEB_URL,STUDYBOT_WEB_BOOTSTRAP_KEY
           script: |
+            set -euo pipefail
+            : "${MCP_OAUTH_ISSUER_URL:?MCP_OAUTH_ISSUER_URL secret is required}"
+            : "${MCP_OAUTH_RESOURCE_URL:?MCP_OAUTH_RESOURCE_URL secret is required}"
+            : "${STUDYBOT_WEB_URL:?STUDYBOT_WEB_URL secret is required}"
+            : "${STUDYBOT_WEB_BOOTSTRAP_KEY:?STUDYBOT_WEB_BOOTSTRAP_KEY secret is required}"
             cd ~/flashcard-telegram-bot
             git pull origin main
-            printf "TELEGRAM_BOT_TOKEN=%s\nMCP_HOST=%s\nWEB_ALLOWED_ORIGINS=%s\n" "$TELEGRAM_BOT_TOKEN" "$MCP_HOST" "$WEB_ALLOWED_ORIGINS" > .env
+            printf "TELEGRAM_BOT_TOKEN=%s\nMCP_HOST=%s\nWEB_ALLOWED_ORIGINS=%s\nMCP_OAUTH_ISSUER_URL=%s\nMCP_OAUTH_RESOURCE_URL=%s\nMCP_OAUTH_REQUIRED_SCOPE=%s\nSTUDYBOT_WEB_URL=%s\nSTUDYBOT_WEB_BOOTSTRAP_KEY=%s\n" "$TELEGRAM_BOT_TOKEN" "$MCP_HOST" "$WEB_ALLOWED_ORIGINS" "$MCP_OAUTH_ISSUER_URL" "$MCP_OAUTH_RESOURCE_URL" "$MCP_OAUTH_REQUIRED_SCOPE" "$STUDYBOT_WEB_URL" "$STUDYBOT_WEB_BOOTSTRAP_KEY" > .env
             chmod 600 .env
+            REMOTE_USER="$(id -un)"
+            REPO_DIR="$(pwd)"
+            sudo sed -e "s|USER_PLACEHOLDER|$REMOTE_USER|g" -e "s|PROJECT_DIR_PLACEHOLDER|$REPO_DIR|g" deploy/studybot-mcp.service | sudo tee /etc/systemd/system/studybot-mcp.service >/dev/null
+            sudo systemctl daemon-reload
+            sudo systemctl enable studybot-mcp
             source venv/bin/activate
             pip install -r requirements.txt --quiet
             sudo systemctl restart studybot studybot-mcp
@@ -28,3 +38,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MCP_HOST: ${{ secrets.MCP_HOST }}
           WEB_ALLOWED_ORIGINS: ${{ secrets.WEB_ALLOWED_ORIGINS }}
+          MCP_OAUTH_ISSUER_URL: ${{ secrets.MCP_OAUTH_ISSUER_URL }}
+          MCP_OAUTH_RESOURCE_URL: ${{ secrets.MCP_OAUTH_RESOURCE_URL }}
+          MCP_OAUTH_REQUIRED_SCOPE: ${{ secrets.MCP_OAUTH_REQUIRED_SCOPE }}
+          STUDYBOT_WEB_URL: ${{ secrets.STUDYBOT_WEB_URL }}
+          STUDYBOT_WEB_BOOTSTRAP_KEY: ${{ secrets.STUDYBOT_WEB_BOOTSTRAP_KEY }}
