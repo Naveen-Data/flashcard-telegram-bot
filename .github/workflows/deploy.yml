@@ -14,11 +14,18 @@ jobs:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
-          envs: TELEGRAM_BOT_TOKEN,MCP_HOST,WEB_ALLOWED_ORIGINS,PGHOST,PGPORT,PGUSER,PGPASSWORD,PGDATABASE,PGSSLMODE
+          envs: TELEGRAM_BOT_TOKEN,MCP_HOST,WEB_ALLOWED_ORIGINS,PGHOST,PGPORT,PGUSER,PGPASSWORD,PGDATABASE,PGSSLMODE,MCP_OAUTH_ISSUER_URL,MCP_OAUTH_RESOURCE_URL,MCP_OAUTH_REQUIRED_SCOPE,STUDYBOT_WEB_URL
           script: |
+            set -euo pipefail
+            : "${MCP_OAUTH_ISSUER_URL:?MCP_OAUTH_ISSUER_URL secret is required}"
+            : "${MCP_OAUTH_RESOURCE_URL:?MCP_OAUTH_RESOURCE_URL secret is required}"
+            : "${STUDYBOT_WEB_URL:?STUDYBOT_WEB_URL secret is required}"
+            MCP_OAUTH_REQUIRED_SCOPE="${MCP_OAUTH_REQUIRED_SCOPE:-mcp:access}"
+            PGPORT="${PGPORT:-5432}"
+            PGSSLMODE="${PGSSLMODE:-require}"
             cd ~/flashcard-telegram-bot
             git pull origin main
-            printf "TELEGRAM_BOT_TOKEN=%s\nMCP_HOST=%s\nWEB_ALLOWED_ORIGINS=%s\nPGHOST=%s\nPGPORT=%s\nPGUSER=%s\nPGPASSWORD=%s\nPGDATABASE=%s\nPGSSLMODE=%s\n" "$TELEGRAM_BOT_TOKEN" "$MCP_HOST" "$WEB_ALLOWED_ORIGINS" "$PGHOST" "$PGPORT" "$PGUSER" "$PGPASSWORD" "$PGDATABASE" "$PGSSLMODE" > .env
+            printf "TELEGRAM_BOT_TOKEN=%s\nMCP_HOST=%s\nWEB_ALLOWED_ORIGINS=%s\nPGHOST=%s\nPGPORT=%s\nPGUSER=%s\nPGPASSWORD=%s\nPGDATABASE=%s\nPGSSLMODE=%s\nMCP_OAUTH_ISSUER_URL=%s\nMCP_OAUTH_RESOURCE_URL=%s\nMCP_OAUTH_REQUIRED_SCOPE=%s\nSTUDYBOT_WEB_URL=%s\n" "$TELEGRAM_BOT_TOKEN" "$MCP_HOST" "$WEB_ALLOWED_ORIGINS" "$PGHOST" "$PGPORT" "$PGUSER" "$PGPASSWORD" "$PGDATABASE" "$PGSSLMODE" "$MCP_OAUTH_ISSUER_URL" "$MCP_OAUTH_RESOURCE_URL" "$MCP_OAUTH_REQUIRED_SCOPE" "$STUDYBOT_WEB_URL" > .env
             chmod 600 .env
             source venv/bin/activate
             pip install -r requirements.txt --quiet
@@ -35,3 +42,7 @@ jobs:
           PGPASSWORD: ${{ secrets.PGPASSWORD }}
           PGDATABASE: ${{ secrets.PGDATABASE }}
           PGSSLMODE: ${{ secrets.PGSSLMODE }}
+          MCP_OAUTH_ISSUER_URL: ${{ secrets.MCP_OAUTH_ISSUER_URL }}
+          MCP_OAUTH_RESOURCE_URL: ${{ secrets.MCP_OAUTH_RESOURCE_URL }}
+          MCP_OAUTH_REQUIRED_SCOPE: ${{ secrets.MCP_OAUTH_REQUIRED_SCOPE }}
+          STUDYBOT_WEB_URL: ${{ secrets.STUDYBOT_WEB_URL }}

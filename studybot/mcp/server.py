@@ -4,11 +4,14 @@ import time
 from collections import defaultdict, deque
 from typing import Optional
 
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
 from studybot import db
+from studybot.db import auth as auth_db
+from studybot.mcp.auth import DatabaseTokenVerifier, OAuthConfig, oauth_tool_meta
 
 logging.basicConfig(
     format="%(asctime)s — %(name)s — %(levelname)s — %(message)s",
@@ -18,11 +21,24 @@ logger = logging.getLogger(__name__)
 
 db.init_db()
 
-mcp_server = MCPServer("study-bot")
+_OAUTH_CONFIG = OAuthConfig.from_environment()
+if _OAUTH_CONFIG is None:
+    mcp_server = MCPServer("study-bot")
+else:
+    mcp_server = MCPServer(
+        "study-bot",
+        auth=AuthSettings(
+            issuer_url=_OAUTH_CONFIG.issuer_url,
+            resource_server_url=_OAUTH_CONFIG.resource_url,
+            required_scopes=[_OAUTH_CONFIG.required_scope],
+            validate_token_resource=True,
+        ),
+        token_verifier=DatabaseTokenVerifier(_OAUTH_CONFIG),
+    )
+_OAUTH_TOOL_META = oauth_tool_meta(_OAUTH_CONFIG.required_scope if _OAUTH_CONFIG else "mcp:access")
 
 _UNAUTHORIZED = {
-    "error": "Invalid or missing API token. Generate one in the web app "
-             "(Settings -> MCP tokens) and connect with Authorization: Bearer <token>."
+    "error": "Invalid or missing bearer token. Connect with OAuth or create a personal MCP token in the web app."
 }
 
 
@@ -35,7 +51,7 @@ def _authed_user(ctx: Context) -> Optional[int]:
     return getattr(getattr(request, "state", None), "study_user_id", None)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def add_card(
     question: str, answer: str, tags: str = "", topic: str = "", notes: str = "", reverse: bool = False,
     ctx: Context = None,
@@ -69,7 +85,7 @@ def add_card(
     return {"id": card_id, "question": question, "answer": answer, "tags": tags_val, "topic": topic_val}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def add_cards_bulk(cards: list[dict], ctx: Context = None) -> dict:
     """Add multiple flashcards in one call.
 
@@ -89,7 +105,7 @@ def add_cards_bulk(cards: list[dict], ctx: Context = None) -> dict:
     return {"ids": ids, "count": len(ids)}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def edit_card(
     card_id: int, question: Optional[str] = None, answer: Optional[str] = None,
     tags: Optional[str] = None, topic: Optional[str] = None, notes: Optional[str] = None,
@@ -108,7 +124,7 @@ def edit_card(
     return {"id": card_id, "updated": True, "card": db.get_card(user_id, card_id)}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def delete_card(card_id: int, ctx: Context = None) -> dict:
     """Permanently delete a card and its review history. Prefer suspend_card if the
     user might want it back — deletion cannot be undone."""
@@ -120,7 +136,7 @@ def delete_card(card_id: int, ctx: Context = None) -> dict:
     return {"id": card_id, "deleted": True}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def suspend_card(card_id: int, suspended: bool = True, ctx: Context = None) -> dict:
     """Take a card out of review rotation (or put it back with suspended=False).
 
@@ -135,7 +151,7 @@ def suspend_card(card_id: int, suspended: bool = True, ctx: Context = None) -> d
     return {"id": card_id, "suspended": suspended}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def search_cards(keyword: str, topic: str = "", ctx: Context = None) -> list[dict]:
     """Find cards whose question or answer contains `keyword`, optionally within one topic.
 
@@ -148,7 +164,7 @@ def search_cards(keyword: str, topic: str = "", ctx: Context = None) -> list[dic
     return db.search_cards(user_id, keyword, topic=topic.strip() or None)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def list_due_cards(topic: str = "", ctx: Context = None) -> list[dict]:
     """Return cards currently due for review, excluding suspended and buried ones.
     Pass topic to review just one bucket instead of everything."""
@@ -158,7 +174,7 @@ def list_due_cards(topic: str = "", ctx: Context = None) -> list[dict]:
     return db.list_due_cards(user_id, topic=topic.strip() or None)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def list_topics(ctx: Context = None) -> list[dict]:
     """List this user's topics with total and due card counts. Check this before
     inventing a new topic name on add_card — reuse an existing one if it fits."""
@@ -168,7 +184,7 @@ def list_topics(ctx: Context = None) -> list[dict]:
     return [{"topic": t, "total": total, "due": due} for t, total, due in db.list_topics(user_id)]
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def get_card_history(card_id: int, ctx: Context = None) -> dict:
     """Full detail for one card plus its recent review log.
 
@@ -185,7 +201,7 @@ def get_card_history(card_id: int, ctx: Context = None) -> dict:
     return {"card": card, "history": db.get_card_history(user_id, card_id, limit=20)}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def get_stats(ctx: Context = None) -> dict:
     """Deck totals: total cards, how many are due, suspended count, stage breakdown."""
     user_id = _authed_user(ctx)
@@ -194,7 +210,7 @@ def get_stats(ctx: Context = None) -> dict:
     return db.get_stats(user_id)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def get_retention_stats(days: int = 30, ctx: Context = None) -> dict:
     """True retention over the last `days`: how often the user recalled a card they
     had already learned (each card's first review is excluded).
@@ -208,7 +224,7 @@ def get_retention_stats(days: int = 30, ctx: Context = None) -> dict:
     return db.get_retention_stats(user_id, days=days)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def get_forecast(days: int = 7, ctx: Context = None) -> dict:
     """Upcoming review load per day, so a study session can be planned around it.
 
@@ -224,7 +240,7 @@ def get_forecast(days: int = 7, ctx: Context = None) -> dict:
     }
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def get_weak_cards(ctx: Context = None) -> list[dict]:
     """Cards the user is struggling with — leeches (4+ wrong in a row) or ones FSRS
     rates as intrinsically hard.
@@ -239,7 +255,7 @@ def get_weak_cards(ctx: Context = None) -> list[dict]:
     return db.list_weak_cards(user_id)
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def add_session_note(topic: str, content: str, tags: str = "", ctx: Context = None) -> dict:
     """Save a note from a study session (a summary, what was covered, traps to watch for).
 
@@ -259,7 +275,7 @@ def add_session_note(topic: str, content: str, tags: str = "", ctx: Context = No
     return {"id": note_id, "topic": topic}
 
 
-@mcp_server.tool()
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
 def list_session_notes(limit: int = 20, ctx: Context = None) -> list[dict]:
     """Return the most recent study-session notes, newest first."""
     user_id = _authed_user(ctx)
@@ -270,7 +286,7 @@ def list_session_notes(limit: int = 20, ctx: Context = None) -> list[dict]:
 
 from studybot.web import register as _register_web  # noqa: E402
 
-_register_web(mcp_server)
+_register_web(mcp_server, _OAUTH_CONFIG)
 
 # The web frontend (studybot-web) is deployed separately on Vercel, and /mcp is
 # called directly by browser-based MCP clients (e.g. claude.ai), so both cross
@@ -320,10 +336,16 @@ class _RequireAuth:
         auth = headers.get(b"authorization", b"").decode()
         token = auth[7:] if auth.startswith("Bearer ") else ""
 
-        user_id = (
-            db.authenticate_api_token(token) if path.startswith("/mcp")
-            else db.authenticate_session(token)
-        ) if token else None
+        user_id = None
+        if token:
+            if path.startswith("/mcp"):
+                user_id = db.authenticate_api_token(token)
+                if user_id is None and _OAUTH_CONFIG is not None:
+                    oauth_token = auth_db.authenticate_oauth_token(token)
+                    if oauth_token and oauth_token["resource"] == _OAUTH_CONFIG.resource_url and _OAUTH_CONFIG.required_scope in oauth_token["scope"].split():
+                        user_id = int(oauth_token["user_id"])
+            else:
+                user_id = db.authenticate_session(token)
 
         if user_id is None:
             await JSONResponse({"error": "Unauthorized"}, status_code=401)(scope, receive, send)
@@ -339,6 +361,9 @@ class _RequireAuth:
 # /api/* just need a ceiling against a runaway client or script.
 _RATE_LIMIT_RULES: list[tuple[str, Optional[str], int, float]] = [
     ("/api/auth/login", "POST", 5, 300),
+    ("/oauth/register", "POST", 10, 3600),
+    ("/oauth/token", "POST", 30, 60),
+    ("/oauth/authorize", "GET", 30, 60),
     ("/api/auth/register", "POST", 3, 900),
     ("/mcp", None, 120, 60),
     ("/api/", None, 60, 60),

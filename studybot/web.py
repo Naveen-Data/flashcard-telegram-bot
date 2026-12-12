@@ -4,12 +4,15 @@ Mounted as custom routes rather than a second service: nginx already terminates
 TLS and proxies everything on this host to port 8811, so this costs no new
 systemd unit, port, firewall rule, or dependency.
 """
+import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from studybot import db
+from studybot.db import auth as auth_db
 from studybot.review import apply_review, card_payload
 
 INDEX = """<!doctype html>
@@ -247,12 +250,136 @@ def _iso(dt):
     return dt.isoformat() if dt else None
 
 
-def register(server) -> None:
+def register(server, oauth_config=None) -> None:
     """Attach the web app to an MCPServer's Starlette app."""
 
     def user_id(request: Request):
         """Set by _RequireAuth in mcp/server.py before this handler ever runs."""
         return getattr(getattr(request, "state", None), "study_user_id", None)
+
+    def oauth_response(payload: dict, status_code: int = 200) -> Response:
+        return JSONResponse(payload, status_code=status_code,
+                            headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @server.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+    async def oauth_metadata(request: Request) -> Response:
+        if oauth_config is None:
+            return JSONResponse({"error": "OAuth is not configured"}, status_code=503)
+        issuer = oauth_config.issuer_url
+        return JSONResponse({
+            "issuer": issuer,
+            "authorization_endpoint": issuer + "/oauth/authorize",
+            "token_endpoint": issuer + "/oauth/token",
+            "registration_endpoint": issuer + "/oauth/register",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "scopes_supported": [oauth_config.required_scope, "offline_access"],
+            "client_id_metadata_document_supported": False,
+        })
+
+    @server.custom_route("/oauth/register", methods=["POST"])
+    async def oauth_register(request: Request) -> Response:
+        if oauth_config is None:
+            return oauth_response({"error": "server_error"}, 503)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or body.get("token_endpoint_auth_method", "none") != "none":
+                raise ValueError("unsupported client metadata")
+            client = auth_db.register_oauth_client(body.get("client_name", "MCP client"), body.get("redirect_uris", []))
+        except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            return oauth_response({"error": "invalid_client_metadata", "error_description": str(exc)}, 400)
+        return oauth_response(client, 201)
+
+    @server.custom_route("/oauth/authorize", methods=["GET"])
+    async def oauth_authorize(request: Request) -> Response:
+        if oauth_config is None:
+            return oauth_response({"error": "server_error"}, 503)
+        params = request.query_params
+        client = auth_db.get_oauth_client(params.get("client_id", ""))
+        redirect_uri = params.get("redirect_uri", "")
+        if client is None or redirect_uri not in client["redirect_uris"]:
+            return oauth_response({"error": "invalid_request", "error_description": "Unknown client or redirect URI"}, 400)
+        if params.get("response_type") != "code":
+            return oauth_response({"error": "unsupported_response_type"}, 400)
+        if params.get("code_challenge_method") != "S256" or not params.get("code_challenge") or not params.get("state"):
+            return oauth_response({"error": "invalid_request", "error_description": "PKCE S256 and state are required"}, 400)
+        if params.get("resource") != oauth_config.resource_url:
+            return oauth_response({"error": "invalid_target"}, 400)
+        scopes = params.get("scope", "").split()
+        if oauth_config.required_scope not in scopes or set(scopes) - {oauth_config.required_scope, "offline_access"}:
+            return oauth_response({"error": "invalid_scope"}, 400)
+        auth_db.touch_oauth_client(client["client_id"])
+        request_id = auth_db.create_authorization_request(
+            client["client_id"], redirect_uri, params.get("state", ""), params["code_challenge"],
+            oauth_config.resource_url, scopes,
+        )
+        return RedirectResponse(oauth_config.consent_url + "/oauth/consent?" + urlencode({"request_id": request_id}), status_code=302)
+
+    @server.custom_route("/oauth/token", methods=["POST"])
+    async def oauth_token(request: Request) -> Response:
+        if oauth_config is None:
+            return oauth_response({"error": "server_error"}, 503)
+        form = {key: values[0] for key, values in parse_qs((await request.body()).decode(), keep_blank_values=True).items()}
+        grant_type, client_id = form.get("grant_type", ""), form.get("client_id", "")
+        resource = form.get("resource", "")
+        if auth_db.get_oauth_client(client_id) is None:
+            return oauth_response({"error": "invalid_client"}, 400)
+        if resource != oauth_config.resource_url:
+            return oauth_response({"error": "invalid_target"}, 400)
+        if grant_type == "authorization_code":
+            redeemed = auth_db.redeem_authorization_code(
+                form.get("code", ""), client_id, form.get("redirect_uri", ""), form.get("code_verifier", ""), resource,
+            )
+            if redeemed is None:
+                return oauth_response({"error": "invalid_grant"}, 400)
+            try:
+                return oauth_response(auth_db.issue_tokens(redeemed["user_id"], client_id, resource, redeemed["scope"]))
+            except ValueError:
+                return oauth_response({"error": "invalid_grant"}, 400)
+        if grant_type == "refresh_token":
+            tokens = auth_db.refresh_tokens(form.get("refresh_token", ""), client_id, resource, form.get("scope") or None)
+            return oauth_response(tokens if tokens else {"error": "invalid_grant"}, 200 if tokens else 400)
+        return oauth_response({"error": "unsupported_grant_type"}, 400)
+
+    @server.custom_route("/api/oauth/requests/{request_id}", methods=["GET"])
+    async def oauth_request_details(request: Request) -> Response:
+        row = auth_db.get_authorization_request(request.path_params["request_id"])
+        if row is None:
+            return JSONResponse({"error": "authorization request expired or unavailable"}, status_code=404)
+        return JSONResponse({"client_name": row["client_name"], "scope": row["scope"].split(),
+                             "resource": row["resource"],
+                             "redirect_host": urlsplit(row["redirect_uri"]).hostname or "unknown"})
+
+    @server.custom_route("/api/oauth/requests/{request_id}/decision", methods=["POST"])
+    async def oauth_request_decision(request: Request) -> Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid decision"}, status_code=400)
+        details = auth_db.decide_authorization_request(
+            user_id(request), request.path_params["request_id"], body.get("approved") is True,
+        )
+        if details is None:
+            return JSONResponse({"error": "authorization request expired or already handled"}, status_code=409)
+        query = {"state": details["state"]}
+        query.update({key: details[key] for key in ("code", "error") if key in details})
+        redirect_uri = details["redirect_uri"]
+        separator = "&" if "?" in redirect_uri else "?"
+        return oauth_response({"redirect_url": redirect_uri + separator + urlencode(query)})
+
+    @server.custom_route("/api/oauth/clients", methods=["GET"])
+    async def oauth_clients(request: Request) -> Response:
+        rows = auth_db.list_oauth_clients(user_id(request))
+        for row in rows:
+            row["created_at"] = _iso(row["created_at"])
+        return JSONResponse(rows)
+
+    @server.custom_route("/api/oauth/clients/{client_id}", methods=["DELETE"])
+    async def revoke_oauth_client(request: Request) -> Response:
+        if not auth_db.revoke_oauth_client(user_id(request), request.path_params["client_id"]):
+            return JSONResponse({"error": "client grant not found"}, status_code=404)
+        return JSONResponse({"ok": True})
 
     @server.custom_route("/app", methods=["GET"])
     async def index(request: Request) -> Response:

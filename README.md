@@ -154,10 +154,16 @@ pip install -r requirements.txt
 
 ### 2. Create `.env`
 
-```bash
-echo "TELEGRAM_BOT_TOKEN=your-token-here" > .env
-chmod 600 .env
+```dotenv
+TELEGRAM_BOT_TOKEN=your-telegram-bot-token
+MCP_OAUTH_ISSUER_URL=https://your-public-host.example
+MCP_OAUTH_RESOURCE_URL=https://your-public-host.example/mcp
+MCP_OAUTH_REQUIRED_SCOPE=mcp:access
+STUDYBOT_WEB_URL=https://your-studybot-web.vercel.app
+STUDYBOT_WEB_BOOTSTRAP_KEY=long-random-one-time-owner-setup-key
 ```
+
+The Telegram bot can run without the MCP variables. The MCP service fails closed at startup until OAuth, the web consent URL, and the one-time owner setup key are configured. Keep `.env` private (`chmod 600 .env`). Add the Vercel origin to `WEB_ALLOWED_ORIGINS`.
 
 ### 3. Run locally
 
@@ -237,7 +243,7 @@ cd flashcard-telegram-bot
 bash deploy/setup.sh
 ```
 
-This installs Python, creates the venv, and registers `studybot` and `studybot-mcp` as systemd services.
+This installs Python, creates the venv, and registers `studybot` and `studybot-mcp` as systemd services. It starts the MCP service only when the required OAuth values are present in `.env`.
 
 ### 4. GitHub Secrets
 
@@ -250,6 +256,11 @@ Repo → Settings → Secrets → Actions:
 | `ORACLE_SSH_KEY` | Contents of your private SSH key |
 | `TELEGRAM_BOT_TOKEN` | Bot token from BotFather |
 | `MCP_HOST` | `0.0.0.0` so the MCP server binds publicly |
+| `MCP_OAUTH_ISSUER_URL` | Public HTTPS origin that serves the OAuth endpoints |
+| `MCP_OAUTH_RESOURCE_URL` | Exact public MCP URL, e.g. `https://<VM_IP>.nip.io/mcp` |
+| `MCP_OAUTH_REQUIRED_SCOPE` | Optional; defaults to `mcp:access` |
+| `STUDYBOT_WEB_URL` | Deployed Vercel frontend origin used for login and OAuth consent |
+| `STUDYBOT_WEB_BOOTSTRAP_KEY` | One-time secret required to create the single owner account |
 
 ### 5. Deploy
 
@@ -294,7 +305,15 @@ claude mcp add study-bot --transport http https://<VM_IP>.nip.io/mcp --scope use
 claude mcp add study-bot --transport http http://127.0.0.1:8811/mcp --scope user
 ```
 
-> The MCP server currently runs **without authentication** — anyone with the URL can read and write your deck. Fine for a personal bot on an obscure host; add auth before sharing the URL.
+### ChatGPT OAuth setup
+
+The backend hosts the OAuth endpoints and MCP resource server. `studybot-web` hosts account login, the browser approval screen, personal bearer-token management, and the approved-app list. The first account is the sole owner of this single-deck installation; registration requires `STUDYBOT_WEB_BOOTSTRAP_KEY` and closes after the owner is created. OAuth uses authorization code with PKCE `S256`, one-hour opaque access tokens, rotating refresh tokens, and the `mcp:access` scope. OAuth and manual API tokens are stored as hashes.
+
+Set the GitHub Actions secrets above before deploying. Open the Vercel app, create the owner account with the setup key, then add the MCP URL in ChatGPT. ChatGPT discovers the issuer from MCP protected-resource metadata and opens the `studybot-web` consent page for approval. The MCP Access page keeps personal tokens and OAuth app grants as separate flows.
+
+In ChatGPT, open **Settings → Apps → Create**, set the connection URL to `https://<VM_IP>.nip.io/mcp`, and complete the Studybot authorization prompt. Workspace admins can use **Workspace settings → Apps → Create**. Add the app to a chat. Custom MCP setup availability depends on your ChatGPT plan and workspace permissions.
+
+For a local MCP server, use an HTTPS tunnel and set `MCP_OAUTH_RESOURCE_URL` to that exact tunnel URL. Keep authentication enabled; the server exposes tools that can edit and permanently delete flashcards.
 
 ### Available tools
 
