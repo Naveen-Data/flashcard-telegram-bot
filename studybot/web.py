@@ -5,14 +5,14 @@ TLS and proxies everything on this host to port 8811, so this costs no new
 systemd unit, port, firewall rule, or dependency.
 """
 import json
-from urllib.parse import urlencode, urlsplit
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from studybot import db
 from studybot.db import auth as auth_db
-from studybot.mcp.auth import OAuthConfig
 from studybot.review import apply_review, card_payload
 
 INDEX = """<!doctype html>
@@ -56,130 +56,210 @@ input{width:100%;font:inherit;color:var(--fg);background:var(--card);border:1px 
 .row .aa{margin-top:8px;color:var(--dim);font-size:14px;white-space:pre-wrap}
 .empty{text-align:center;color:var(--dim);padding:48px 16px}
 .kbd{color:var(--dim);font-size:12px;text-align:center;margin-top:14px}
+.tabs{display:flex;gap:8px;margin-bottom:14px}
+.tabs button{flex:1}
+.tabs button.on{background:var(--accent);color:#fff}
 @media(hover:none){.kbd{display:none}}
 </style></head><body>
-<header><b id="title">Review</b><span id="count"></span></header>
-<main id="view"></main>
-<nav>
-  <button id="tab-review" class="on" onclick="go('review')">Review</button>
-  <button id="tab-browse" onclick="go('browse')">Browse</button>
-  <button id="tab-stats" onclick="go('stats')">Stats</button>
-  <button id="tab-notes" onclick="go('notes')">Notes</button>
-</nav>
+<div id="root"></div>
 <script>
-const $=s=>document.querySelector(s), view=$('#view');
-let tab='review', queue=[], idx=0, shown=false;
+const $=s=>document.querySelector(s);
 const esc=s=>(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const api=(p,o)=>fetch(p,o).then(r=>r.json());
 
-function go(t){
-  tab=t;
-  for(const k of ['review','browse','stats','notes']) $('#tab-'+k).classList.toggle('on',k===t);
-  $('#title').textContent={review:'Review',browse:'Browse',stats:'Stats',notes:'Notes'}[t];
-  ({review:loadReview,browse:loadBrowse,stats:loadStats,notes:loadNotes}[t])();
+function getToken(){ return localStorage.getItem('session')||'' }
+function setToken(t){ t?localStorage.setItem('session',t):localStorage.removeItem('session') }
+async function api(p,o={}){
+  const headers={...(o.headers||{}), Authorization:'Bearer '+getToken()};
+  const res=await fetch(p,{...o,headers});
+  if(res.status===401){ setToken(null); renderAuth(); throw new Error('unauthorized'); }
+  return res.json();
 }
 
-async function loadReview(){
-  view.innerHTML='<div class="empty">Loading…</div>';
-  queue=await api('/api/due'); idx=0; shown=false; render();
-}
-
-function render(){
-  const c=queue[idx];
-  $('#count').textContent=queue.length?`${idx+1}/${queue.length}`:'';
-  if(!c){
-    view.innerHTML='<div class="empty">Nothing due. <br><br>🎉</div>';
-    return;
+function renderAuth(){
+  let mode='login';
+  const root=$('#root');
+  function draw(){
+    root.innerHTML=`<main style="padding-top:80px">
+      <div class="card" style="max-width:320px;margin:0 auto">
+        <div class="q" style="margin-bottom:16px">${mode==='register'?'Create account':'Log in'}</div>
+        <div class="tabs">
+          <button class="${mode==='login'?'on':''}" id="t-login">Log in</button>
+          <button class="${mode==='register'?'on':''}" id="t-register">Register</button>
+        </div>
+        <input id="u" placeholder="Username" autocomplete="username">
+        <input id="p" placeholder="Password" type="password" autocomplete="current-password">
+        <div id="err" class="notes" style="color:#e05555"></div>
+        <button class="wide" id="go">${mode==='register'?'Create account':'Log in'}</button>
+      </div>
+    </main>`;
+    $('#t-login').onclick=()=>{mode='login';draw()};
+    $('#t-register').onclick=()=>{mode='register';draw()};
+    $('#go').onclick=async()=>{
+      const username=$('#u').value.trim(), password=$('#p').value;
+      const path=mode==='register'?'/api/auth/register':'/api/auth/login';
+      const res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({username,password})});
+      const data=await res.json();
+      if(!res.ok){ $('#err').textContent=data.error||'Failed'; return; }
+      setToken(data.token); renderApp();
+    };
   }
-  view.innerHTML=`<div class="card">
-    <div class="q">${esc(c.front)}</div>
-    ${shown?`<div class="a">${esc(c.back)}</div>`:''}
-    ${shown&&c.notes?`<div class="notes">📝 ${esc(c.notes)}</div>`:''}
-    ${c.tags?`<div class="tags">🏷 ${esc(c.tags)}</div>`:''}
-  </div>
-  ${shown?`<div class="rate">
-    <button onclick="rate(1)">🔴 Again</button>
-    <button onclick="rate(3)">🟠 Hard</button>
-    <button onclick="rate(4)">🟢 Good</button>
-    <button onclick="rate(5)">🔵 Easy</button></div>
-    <div class="kbd">1–4 to rate</div>`
-   :`<button class="wide" onclick="reveal()">Reveal</button>
-     <div class="kbd">space to reveal</div>`}`;
+  draw();
 }
 
-function reveal(){ shown=true; render(); }
+function renderApp(){
+  const root=$('#root');
+  root.innerHTML=`<header><b id="title">Review</b><span style="display:flex;align-items:center;gap:10px">
+    <span id="count"></span><button id="logout" style="padding:4px 10px;min-height:auto;font-size:12px">Log out</button></span></header>
+  <main id="view"></main>
+  <nav>
+    <button id="tab-review" class="on">Review</button>
+    <button id="tab-browse">Browse</button>
+    <button id="tab-stats">Stats</button>
+    <button id="tab-notes">Notes</button>
+    <button id="tab-tokens">Tokens</button>
+  </nav>`;
+  const view=$('#view');
+  let tab='review', queue=[], idx=0, shown=false;
 
-async function rate(q){
-  const c=queue[idx]; if(!c) return;
-  shown=false;
-  const r=await api('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({id:c.id,quality:q})});
-  if(q===1) queue.push(c);           // Again — see it again this session
-  idx++; render();
-  if(r&&r.interval_days) $('#count').textContent=`${Math.min(idx+1,queue.length)}/${queue.length} · +${r.interval_days}d`;
+  $('#logout').onclick=async()=>{
+    await api('/api/auth/logout',{method:'POST'}).catch(()=>{});
+    setToken(null); renderAuth();
+  };
+
+  function go(t){
+    tab=t;
+    for(const k of ['review','browse','stats','notes','tokens']) $('#tab-'+k).classList.toggle('on',k===t);
+    $('#title').textContent={review:'Review',browse:'Browse',stats:'Stats',notes:'Notes',tokens:'Tokens'}[t];
+    ({review:loadReview,browse:loadBrowse,stats:loadStats,notes:loadNotes,tokens:loadTokens}[t])();
+  }
+  for(const k of ['review','browse','stats','notes','tokens']) $('#tab-'+k).onclick=()=>go(k);
+
+  async function loadReview(){
+    view.innerHTML='<div class="empty">Loading…</div>';
+    queue=await api('/api/due'); idx=0; shown=false; renderCard();
+  }
+
+  function renderCard(){
+    const c=queue[idx];
+    $('#count').textContent=queue.length?`${idx+1}/${queue.length}`:'';
+    if(!c){ view.innerHTML='<div class="empty">Nothing due. <br><br>🎉</div>'; return; }
+    view.innerHTML=`<div class="card">
+      <div class="q">${esc(c.front)}</div>
+      ${shown?`<div class="a">${esc(c.back)}</div>`:''}
+      ${shown&&c.notes?`<div class="notes">📝 ${esc(c.notes)}</div>`:''}
+      ${c.tags?`<div class="tags">🏷 ${esc(c.tags)}</div>`:''}
+    </div>
+    ${shown?`<div class="rate">
+      <button onclick="window.__rate(1)">🔴 Again</button>
+      <button onclick="window.__rate(3)">🟠 Hard</button>
+      <button onclick="window.__rate(4)">🟢 Good</button>
+      <button onclick="window.__rate(5)">🔵 Easy</button></div>
+      <div class="kbd">1–4 to rate</div>`
+     :`<button class="wide" onclick="window.__reveal()">Reveal</button>
+       <div class="kbd">space to reveal</div>`}`;
+  }
+  window.__reveal=()=>{ shown=true; renderCard(); };
+  window.__rate=async(q)=>{
+    const c=queue[idx]; if(!c) return;
+    shown=false;
+    const r=await api('/api/answer',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:c.id,quality:q})});
+    if(q===1) queue.push(c);
+    idx++; renderCard();
+    if(r&&r.interval_days) $('#count').textContent=`${Math.min(idx+1,queue.length)}/${queue.length} · +${r.interval_days}d`;
+  };
+
+  async function loadBrowse(){
+    $('#count').textContent='';
+    view.innerHTML='<input id="q" placeholder="Search cards…" autocomplete="off"><div id="list"></div>';
+    const q=$('#q');
+    let t; q.oninput=()=>{clearTimeout(t);t=setTimeout(()=>search(q.value),200)};
+    q.focus(); search('');
+  }
+  async function search(term){
+    const cards=await api('/api/cards?q='+encodeURIComponent(term));
+    $('#list').innerHTML=cards.length?cards.map(c=>
+      `<div class="row" onclick="this.querySelector('.aa').hidden=!this.querySelector('.aa').hidden">
+         <div class="qq">${esc(c.front)}</div>
+         <div class="aa" hidden>${esc(c.back)}${c.tags?'<br>🏷 '+esc(c.tags):''}</div>
+       </div>`).join(''):'<div class="empty">No cards.</div>';
+  }
+
+  async function loadStats(){
+    $('#count').textContent='';
+    const s=await api('/api/stats');
+    const weak=Object.entries(s.retention.by_tag).slice(0,8);
+    view.innerHTML=`<div class="card">
+      <div class="q">${s.retention.retention}% retention</div>
+      <div class="notes">${s.retention.reviews} reviews in the last 30 days</div></div>
+     <div class="card"><div class="q">${s.deck.total} cards</div>
+      <div class="notes">${s.deck.due} due · ${s.deck.suspended} suspended · 🔥 ${s.streak} day streak</div></div>
+     ${weak.length?`<div class="card"><div class="q" style="font-size:16px">Weakest tags</div>${
+       weak.map(([t,d])=>`<div class="notes">${esc(t)} — ${d.retention}% (${d.reviews})</div>`).join('')}</div>`:''}
+     <div class="card"><div class="q" style="font-size:16px">Next 7 days</div>${
+       s.forecast.map(f=>`<div class="notes">${esc(f.day)} — ${f.due}</div>`).join('')}</div>`;
+  }
+
+  async function loadNotes(){
+    $('#count').textContent='';
+    const notes=await api('/api/notes');
+    view.innerHTML=notes.length?notes.map(n=>
+      `<div class="card">
+         <div class="q" style="font-size:16px">${esc(n.topic)}</div>
+         <div class="notes">${esc(n.content)}</div>
+         ${n.tags?`<div class="tags">🏷 ${esc(n.tags)}</div>`:''}
+       </div>`).join(''):'<div class="empty">No session notes yet.</div>';
+  }
+
+  async function loadTokens(){
+    $('#count').textContent='';
+    const tokens=await api('/api/tokens');
+    view.innerHTML=`<button class="wide" id="new-token" style="margin-bottom:14px">+ New MCP token</button>
+      <div id="created"></div>` +
+      (tokens.length?tokens.map(t=>
+        `<div class="row"><div class="qq">${esc(t.name)}</div>
+         <div class="aa" style="display:block">Created ${t.created_at.slice(0,10)}${t.expires_at?' · expires '+t.expires_at.slice(0,10):''}${t.last_used_at?' · last used '+t.last_used_at.slice(0,10):' · never used'}</div>
+         <button data-id="${t.id}" class="revoke" style="margin-top:8px;font-size:12px;padding:6px 10px;min-height:auto">Revoke</button>
+        </div>`).join(''):'<div class="empty">No MCP tokens yet. Create one to connect Claude or another AI client.</div>');
+    $('#new-token').onclick=async()=>{
+      const name=prompt('Token name (e.g. "Claude Desktop"):'); if(!name) return;
+      const r=await api('/api/tokens',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+      $('#created').innerHTML=`<div class="card"><div class="q" style="font-size:15px">Copy this now — shown once</div>
+        <div class="notes" style="word-break:break-all;font-family:monospace">${esc(r.token)}</div></div>`;
+      loadTokens();
+    };
+    document.querySelectorAll('.revoke').forEach(b=>b.onclick=async()=>{
+      await api('/api/tokens/'+b.dataset.id,{method:'DELETE'}); loadTokens();
+    });
+  }
+
+  document.onkeydown=e=>{
+    if(tab!=='review') return;
+    if(e.key===' '&&!shown){e.preventDefault();window.__reveal();}
+    else if(shown&&['1','2','3','4'].includes(e.key)) window.__rate([1,3,4,5][+e.key-1]);
+  };
+  go('review');
 }
 
-async function loadBrowse(){
-  $('#count').textContent='';
-  view.innerHTML='<input id="q" placeholder="Search cards…" autocomplete="off"><div id="list"></div>';
-  const q=$('#q');
-  let t; q.oninput=()=>{clearTimeout(t);t=setTimeout(()=>search(q.value),200)};
-  q.focus(); search('');
-}
-
-async function search(term){
-  const cards=await api('/api/cards?q='+encodeURIComponent(term));
-  $('#list').innerHTML=cards.length?cards.map(c=>
-    `<div class="row" onclick="this.querySelector('.aa').hidden=!this.querySelector('.aa').hidden">
-       <div class="qq">${esc(c.front)}</div>
-       <div class="aa" hidden>${esc(c.back)}${c.tags?'<br>🏷 '+esc(c.tags):''}</div>
-     </div>`).join(''):'<div class="empty">No cards.</div>';
-}
-
-async function loadStats(){
-  $('#count').textContent='';
-  const s=await api('/api/stats');
-  const weak=Object.entries(s.retention.by_tag).slice(0,8);
-  view.innerHTML=`<div class="card">
-    <div class="q">${s.retention.retention}% retention</div>
-    <div class="notes">${s.retention.reviews} reviews in the last 30 days</div></div>
-   <div class="card"><div class="q">${s.deck.total} cards</div>
-    <div class="notes">${s.deck.due} due · ${s.deck.suspended} suspended · 🔥 ${s.streak} day streak</div></div>
-   ${weak.length?`<div class="card"><div class="q" style="font-size:16px">Weakest tags</div>${
-     weak.map(([t,d])=>`<div class="notes">${esc(t)} — ${d.retention}% (${d.reviews})</div>`).join('')}</div>`:''}
-   <div class="card"><div class="q" style="font-size:16px">Next 7 days</div>${
-     s.forecast.map(f=>`<div class="notes">${esc(f.day)} — ${f.due}</div>`).join('')}</div>`;
-}
-
-async function loadNotes(){
-  $('#count').textContent='';
-  const notes=await api('/api/notes');
-  view.innerHTML=notes.length?notes.map(n=>
-    `<div class="card">
-       <div class="q" style="font-size:16px">${esc(n.topic)}</div>
-       <div class="notes">${esc(n.content)}</div>
-       ${n.tags?`<div class="tags">🏷 ${esc(n.tags)}</div>`:''}
-     </div>`).join(''):'<div class="empty">No session notes yet.</div>';
-}
-
-document.onkeydown=e=>{
-  if(tab!=='review') return;
-  if(e.key===' '&&!shown){e.preventDefault();reveal();}
-  else if(shown&&['1','2','3','4'].includes(e.key)) rate([1,3,4,5][+e.key-1]);
-};
-go('review');
+getToken()?renderApp():renderAuth();
 </script></body></html>"""
 
 
-def register(server, oauth_config: OAuthConfig | None = None) -> None:
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def register(server, oauth_config=None) -> None:
     """Attach the web app to an MCPServer's Starlette app."""
 
-    def token_response(payload: dict, status_code: int = 200) -> Response:
+    def user_id(request: Request):
+        """Set by _RequireAuth in mcp/server.py before this handler ever runs."""
+        return getattr(getattr(request, "state", None), "study_user_id", None)
+
+    def oauth_response(payload: dict, status_code: int = 200) -> Response:
         return JSONResponse(payload, status_code=status_code,
                             headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
-
-    def chat_id():
-        return db.get_registered_chat_id()
 
     @server.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
     async def oauth_metadata(request: Request) -> Response:
@@ -202,129 +282,66 @@ def register(server, oauth_config: OAuthConfig | None = None) -> None:
     @server.custom_route("/oauth/register", methods=["POST"])
     async def oauth_register(request: Request) -> Response:
         if oauth_config is None:
-            return JSONResponse({"error": "server_error"}, status_code=503)
+            return oauth_response({"error": "server_error"}, 503)
         try:
             body = await request.json()
-            if not isinstance(body, dict):
-                raise ValueError("client metadata must be a JSON object")
-            if body.get("token_endpoint_auth_method", "none") != "none":
-                return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+            if not isinstance(body, dict) or body.get("token_endpoint_auth_method", "none") != "none":
+                raise ValueError("unsupported client metadata")
             client = auth_db.register_oauth_client(body.get("client_name", "MCP client"), body.get("redirect_uris", []))
         except (ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
-            return JSONResponse({"error": "invalid_client_metadata", "error_description": str(exc)}, status_code=400)
-        return JSONResponse(client, status_code=201)
+            return oauth_response({"error": "invalid_client_metadata", "error_description": str(exc)}, 400)
+        return oauth_response(client, 201)
 
     @server.custom_route("/oauth/authorize", methods=["GET"])
     async def oauth_authorize(request: Request) -> Response:
         if oauth_config is None:
-            return JSONResponse({"error": "server_error"}, status_code=503)
+            return oauth_response({"error": "server_error"}, 503)
         params = request.query_params
         client = auth_db.get_oauth_client(params.get("client_id", ""))
         redirect_uri = params.get("redirect_uri", "")
         if client is None or redirect_uri not in client["redirect_uris"]:
-            return JSONResponse({"error": "invalid_request", "error_description": "Unknown client or redirect URI"}, status_code=400)
+            return oauth_response({"error": "invalid_request", "error_description": "Unknown client or redirect URI"}, 400)
         if params.get("response_type") != "code":
-            return JSONResponse({"error": "unsupported_response_type"}, status_code=400)
-        if params.get("code_challenge_method") != "S256" or not params.get("code_challenge"):
-            return JSONResponse({"error": "invalid_request", "error_description": "PKCE S256 is required"}, status_code=400)
-        if not params.get("state"):
-            return JSONResponse({"error": "invalid_request", "error_description": "state is required"}, status_code=400)
+            return oauth_response({"error": "unsupported_response_type"}, 400)
+        if params.get("code_challenge_method") != "S256" or not params.get("code_challenge") or not params.get("state"):
+            return oauth_response({"error": "invalid_request", "error_description": "PKCE S256 and state are required"}, 400)
         if params.get("resource") != oauth_config.resource_url:
-            return JSONResponse({"error": "invalid_target", "error_description": "Resource does not match this MCP server"}, status_code=400)
+            return oauth_response({"error": "invalid_target"}, 400)
         scopes = params.get("scope", "").split()
         if oauth_config.required_scope not in scopes or set(scopes) - {oauth_config.required_scope, "offline_access"}:
-            return JSONResponse({"error": "invalid_scope"}, status_code=400)
+            return oauth_response({"error": "invalid_scope"}, 400)
         auth_db.touch_oauth_client(client["client_id"])
         request_id = auth_db.create_authorization_request(
-            client["client_id"], redirect_uri, params.get("state", ""),
-            params["code_challenge"], oauth_config.resource_url, scopes,
+            client["client_id"], redirect_uri, params.get("state", ""), params["code_challenge"],
+            oauth_config.resource_url, scopes,
         )
         return RedirectResponse(oauth_config.consent_url + "/oauth/consent?" + urlencode({"request_id": request_id}), status_code=302)
 
     @server.custom_route("/oauth/token", methods=["POST"])
     async def oauth_token(request: Request) -> Response:
         if oauth_config is None:
-            return token_response({"error": "server_error"}, status_code=503)
-        form = await request.form()
-        grant_type = form.get("grant_type", "")
-        client_id = str(form.get("client_id", ""))
-        resource = str(form.get("resource", ""))
+            return oauth_response({"error": "server_error"}, 503)
+        form = {key: values[0] for key, values in parse_qs((await request.body()).decode(), keep_blank_values=True).items()}
+        grant_type, client_id = form.get("grant_type", ""), form.get("client_id", "")
+        resource = form.get("resource", "")
         if auth_db.get_oauth_client(client_id) is None:
-            return token_response({"error": "invalid_client"}, status_code=400)
+            return oauth_response({"error": "invalid_client"}, 400)
         if resource != oauth_config.resource_url:
-            return token_response({"error": "invalid_target"}, status_code=400)
+            return oauth_response({"error": "invalid_target"}, 400)
         if grant_type == "authorization_code":
-            result = auth_db.redeem_authorization_code(
-                str(form.get("code", "")), client_id, str(form.get("redirect_uri", "")),
-                str(form.get("code_verifier", "")), resource,
+            redeemed = auth_db.redeem_authorization_code(
+                form.get("code", ""), client_id, form.get("redirect_uri", ""), form.get("code_verifier", ""), resource,
             )
-            if result is None:
-                return token_response({"error": "invalid_grant"}, status_code=400)
+            if redeemed is None:
+                return oauth_response({"error": "invalid_grant"}, 400)
             try:
-                tokens = auth_db.issue_tokens(result["user_id"], client_id, resource, result["scope"])
+                return oauth_response(auth_db.issue_tokens(redeemed["user_id"], client_id, resource, redeemed["scope"]))
             except ValueError:
-                return token_response({"error": "invalid_grant"}, status_code=400)
-            return token_response(tokens)
+                return oauth_response({"error": "invalid_grant"}, 400)
         if grant_type == "refresh_token":
-            tokens = auth_db.refresh_tokens(
-                str(form.get("refresh_token", "")), client_id, resource,
-                str(form.get("scope", "")) or None,
-            )
-            if tokens is None:
-                return token_response({"error": "invalid_grant"}, status_code=400)
-            return token_response(tokens)
-        return token_response({"error": "unsupported_grant_type"}, status_code=400)
-
-    @server.custom_route("/api/auth/register", methods=["POST"])
-    async def auth_register(request: Request) -> Response:
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "invalid registration details"}, status_code=400)
-        try:
-            token = auth_db.register_owner(body.get("username", ""), body.get("password", ""), body.get("bootstrap_key", ""))
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        return token_response({"token": token}, status_code=201)
-
-    @server.custom_route("/api/auth/login", methods=["POST"])
-    async def auth_login(request: Request) -> Response:
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "invalid credentials"}, status_code=400)
-        token = auth_db.login(body.get("username", ""), body.get("password", ""))
-        if token is None:
-            return JSONResponse({"error": "invalid username or password"}, status_code=401)
-        return token_response({"token": token})
-
-    @server.custom_route("/api/auth/logout", methods=["POST"])
-    async def auth_logout(request: Request) -> Response:
-        auth_header = request.headers.get("authorization", "")
-        auth_db.logout(auth_header[7:] if auth_header.startswith("Bearer ") else "")
-        return JSONResponse({"ok": True})
-
-    @server.custom_route("/api/tokens", methods=["GET"])
-    async def list_tokens(request: Request) -> Response:
-        return JSONResponse(auth_db.list_api_tokens(request.state.study_user_id))
-
-    @server.custom_route("/api/tokens", methods=["POST"])
-    async def create_token(request: Request) -> Response:
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"error": "name is required"}, status_code=400)
-        try:
-            return token_response(auth_db.create_api_token(request.state.study_user_id, body.get("name", "")), status_code=201)
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-
-    @server.custom_route("/api/tokens/{token_id}", methods=["DELETE"])
-    async def delete_token(request: Request) -> Response:
-        try:
-            token_id = int(request.path_params["token_id"])
-        except (KeyError, ValueError):
-            return JSONResponse({"error": "invalid token id"}, status_code=400)
-        if not auth_db.revoke_api_token(request.state.study_user_id, token_id):
-            return JSONResponse({"error": "token not found"}, status_code=404)
-        return JSONResponse({"ok": True})
+            tokens = auth_db.refresh_tokens(form.get("refresh_token", ""), client_id, resource, form.get("scope") or None)
+            return oauth_response(tokens if tokens else {"error": "invalid_grant"}, 200 if tokens else 400)
+        return oauth_response({"error": "unsupported_grant_type"}, 400)
 
     @server.custom_route("/api/oauth/requests/{request_id}", methods=["GET"])
     async def oauth_request_details(request: Request) -> Response:
@@ -340,25 +357,27 @@ def register(server, oauth_config: OAuthConfig | None = None) -> None:
         body = await request.json()
         if not isinstance(body, dict):
             return JSONResponse({"error": "invalid decision"}, status_code=400)
-        result = auth_db.decide_authorization_request(
-            request.state.study_user_id, request.path_params["request_id"], body.get("approved") is True,
+        details = auth_db.decide_authorization_request(
+            user_id(request), request.path_params["request_id"], body.get("approved") is True,
         )
-        if result is None:
+        if details is None:
             return JSONResponse({"error": "authorization request expired or already handled"}, status_code=409)
-        details = json.loads(result)
         query = {"state": details["state"]}
-        query.update({key: value for key, value in details.items() if key in ("code", "error")})
+        query.update({key: details[key] for key in ("code", "error") if key in details})
         redirect_uri = details["redirect_uri"]
         separator = "&" if "?" in redirect_uri else "?"
-        return token_response({"redirect_url": redirect_uri + separator + urlencode(query)})
+        return oauth_response({"redirect_url": redirect_uri + separator + urlencode(query)})
 
     @server.custom_route("/api/oauth/clients", methods=["GET"])
     async def oauth_clients(request: Request) -> Response:
-        return JSONResponse(auth_db.list_oauth_clients(request.state.study_user_id))
+        rows = auth_db.list_oauth_clients(user_id(request))
+        for row in rows:
+            row["created_at"] = _iso(row["created_at"])
+        return JSONResponse(rows)
 
     @server.custom_route("/api/oauth/clients/{client_id}", methods=["DELETE"])
     async def revoke_oauth_client(request: Request) -> Response:
-        if not auth_db.revoke_oauth_client(request.state.study_user_id, request.path_params["client_id"]):
+        if not auth_db.revoke_oauth_client(user_id(request), request.path_params["client_id"]):
             return JSONResponse({"error": "client grant not found"}, status_code=404)
         return JSONResponse({"ok": True})
 
@@ -368,25 +387,50 @@ def register(server, oauth_config: OAuthConfig | None = None) -> None:
 
     @server.custom_route("/api/due", methods=["GET"])
     async def due(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse([])
-        return JSONResponse([card_payload(c) for c in db.list_due_cards(cid)])
+        topic = request.query_params.get("topic", "").strip() or None
+        return JSONResponse([card_payload(c) for c in db.list_due_cards(user_id(request), topic=topic)])
 
     @server.custom_route("/api/cards", methods=["GET"])
     async def cards(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse([])
+        uid = user_id(request)
         term = request.query_params.get("q", "").strip()
-        rows = db.search_cards(cid, term) if term else db.list_all_cards(cid)
+        topic = request.query_params.get("topic", "").strip() or None
+        rows = db.search_cards(uid, term, topic=topic) if term else db.list_all_cards(uid, topic=topic)
         return JSONResponse([card_payload(c) for c in rows[:200]])
+
+    @server.custom_route("/api/topics", methods=["GET"])
+    async def topics(request: Request) -> Response:
+        rows = db.list_topics(user_id(request))
+        return JSONResponse([{"topic": t, "total": total, "due": due} for t, total, due in rows])
+
+    @server.custom_route("/api/cards/{card_id}", methods=["PATCH"])
+    async def edit_card_route(request: Request) -> Response:
+        try:
+            card_id = int(request.path_params["card_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid card id"}, status_code=400)
+        body = await request.json()
+        ok = db.edit_card(
+            user_id(request), card_id,
+            question=body.get("question"), answer=body.get("answer"),
+            tags=body.get("tags"), notes=body.get("notes"), topic=body.get("topic"),
+        )
+        if not ok:
+            return JSONResponse({"error": "card not found"}, status_code=404)
+        return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
+
+    @server.custom_route("/api/cards/{card_id}", methods=["DELETE"])
+    async def delete_card_route(request: Request) -> Response:
+        try:
+            card_id = int(request.path_params["card_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid card id"}, status_code=400)
+        if not db.delete_card(user_id(request), card_id):
+            return JSONResponse({"error": "card not found"}, status_code=404)
+        return JSONResponse({"ok": True})
 
     @server.custom_route("/api/answer", methods=["POST"])
     async def answer(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse({"error": "no registered chat"}, status_code=400)
         body = await request.json()
         try:
             card_id, quality = int(body["id"]), int(body["quality"])
@@ -394,41 +438,145 @@ def register(server, oauth_config: OAuthConfig | None = None) -> None:
             return JSONResponse({"error": "id and quality required"}, status_code=400)
         if quality not in (1, 3, 4, 5):
             return JSONResponse({"error": "quality must be 1, 3, 4 or 5"}, status_code=400)
-        card = apply_review(cid, card_id, quality)
+        card = apply_review(user_id(request), card_id, quality)
         if card is None:
             return JSONResponse({"error": "card not found"}, status_code=404)
-        return JSONResponse({"id": card["id"], "interval_days": card["interval_days"],
-                             "due_at": card["due_at"]})
+        return JSONResponse({
+            "id": card["id"], "interval_days": card["interval_days"], "due_at": _iso(card["due_at"]),
+        })
 
     @server.custom_route("/api/stats", methods=["GET"])
     async def stats(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse({"error": "no registered chat"}, status_code=400)
+        uid = user_id(request)
         return JSONResponse({
-            "deck": db.get_stats(cid),
-            "retention": db.get_retention_stats(cid, days=30),
-            "streak": db.get_streak_info(cid)["current"],
-            "forecast": [{"day": d, "due": n} for d, n in db.get_forecast(cid, days=7)],
+            "deck": db.get_stats(uid),
+            "retention": db.get_retention_stats(uid, days=30),
+            "streak": db.get_streak_info(uid)["current"],
+            "forecast": [{"day": d, "due": n} for d, n in db.get_forecast(uid, days=7)],
         })
 
     @server.custom_route("/api/notes", methods=["GET"])
     async def notes(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse([])
-        return JSONResponse(db.list_session_notes(cid))
+        uid = user_id(request)
+        term = request.query_params.get("q", "").strip()
+        rows = db.search_session_notes(uid, term) if term else db.list_session_notes(uid)
+        for r in rows:
+            r["created_at"] = _iso(r["created_at"])
+        return JSONResponse(rows)
 
     @server.custom_route("/api/notes", methods=["POST"])
     async def add_note(request: Request) -> Response:
-        cid = chat_id()
-        if cid is None:
-            return JSONResponse({"error": "no registered chat"}, status_code=400)
         body = await request.json()
         topic = (body.get("topic") or "").strip()
         content = (body.get("content") or "").strip()
         if not topic or not content:
             return JSONResponse({"error": "topic and content required"}, status_code=400)
         tags = (body.get("tags") or "").strip() or None
-        note_id = db.add_session_note(cid, topic, content, tags=tags)
+        note_id = db.add_session_note(user_id(request), topic, content, tags=tags)
         return JSONResponse({"id": note_id, "topic": topic})
+
+    @server.custom_route("/api/notes/{note_id}", methods=["PATCH"])
+    async def edit_note_route(request: Request) -> Response:
+        try:
+            note_id = int(request.path_params["note_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid note id"}, status_code=400)
+        body = await request.json()
+        ok = db.edit_session_note(
+            user_id(request), note_id,
+            topic=body.get("topic"), content=body.get("content"), tags=body.get("tags"),
+        )
+        if not ok:
+            return JSONResponse({"error": "note not found"}, status_code=404)
+        return JSONResponse({"ok": True})
+
+    @server.custom_route("/api/notes/{note_id}", methods=["DELETE"])
+    async def delete_note_route(request: Request) -> Response:
+        try:
+            note_id = int(request.path_params["note_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid note id"}, status_code=400)
+        if not db.delete_session_note(user_id(request), note_id):
+            return JSONResponse({"error": "note not found"}, status_code=404)
+        return JSONResponse({"ok": True})
+
+    # --- MCP personal access tokens ---
+
+    @server.custom_route("/api/tokens", methods=["GET"])
+    async def list_tokens(request: Request) -> Response:
+        rows = db.list_api_tokens(user_id(request))
+        for r in rows:
+            for key in ("created_at", "expires_at", "last_used_at", "revoked_at"):
+                r[key] = _iso(r.get(key))
+        return JSONResponse(rows)
+
+    @server.custom_route("/api/tokens", methods=["POST"])
+    async def create_token(request: Request) -> Response:
+        body = await request.json()
+        name = (body.get("name") or "").strip()
+        if not name:
+            return JSONResponse({"error": "name is required"}, status_code=400)
+        expires_at = None
+        if body.get("expires_days"):
+            try:
+                expires_at = datetime.now(timezone.utc) + timedelta(days=int(body["expires_days"]))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "expires_days must be a number"}, status_code=400)
+        try:
+            info, raw = db.create_api_token(user_id(request), name, expires_at=expires_at)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        for key in ("created_at", "expires_at", "last_used_at", "revoked_at"):
+            info[key] = _iso(info.get(key))
+        return JSONResponse({**info, "token": raw}, status_code=201)
+
+    @server.custom_route("/api/tokens/{token_id}", methods=["DELETE"])
+    async def revoke_token(request: Request) -> Response:
+        try:
+            token_id = int(request.path_params["token_id"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "invalid token id"}, status_code=400)
+        if not db.revoke_api_token(user_id(request), token_id):
+            return JSONResponse({"error": "token not found"}, status_code=404)
+        return JSONResponse({"ok": True})
+
+    # --- auth: these stay reachable without a session (see _RequireAuth in
+    # mcp/server.py, which special-cases /api/auth/*). Registration is open —
+    # any number of accounts, no single-account gate. ---
+
+    @server.custom_route("/api/auth/register", methods=["POST"])
+    async def auth_register(request: Request) -> Response:
+        body = await request.json()
+        try:
+            _, token = db.register_user(
+                body.get("username", ""), body.get("password", ""), body.get("display_name"),
+            )
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return JSONResponse({"token": token}, status_code=201)
+
+    @server.custom_route("/api/auth/login", methods=["POST"])
+    async def auth_login(request: Request) -> Response:
+        body = await request.json()
+        token = db.login(body.get("username", ""), body.get("password", ""))
+        if token is None:
+            return JSONResponse({"error": "invalid username or password"}, status_code=401)
+        return JSONResponse({"token": token})
+
+    @server.custom_route("/api/auth/logout", methods=["POST"])
+    async def auth_logout(request: Request) -> Response:
+        auth = request.headers.get("authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else ""
+        db.logout(token)
+        return JSONResponse({"ok": True})
+
+    @server.custom_route("/api/auth/change-password", methods=["POST"])
+    async def auth_change_password(request: Request) -> Response:
+        body = await request.json()
+        try:
+            ok = db.change_password(user_id(request), body.get("old_password", ""), body.get("new_password", ""))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        if not ok:
+            return JSONResponse({"error": "old password is incorrect"}, status_code=401)
+        return JSONResponse({"ok": True})

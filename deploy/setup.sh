@@ -4,6 +4,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SERVICE_NAME="studybot"
 
 echo "==> Installing system packages..."
 if command -v apt-get &>/dev/null; then
@@ -19,30 +20,30 @@ echo "==> Creating virtualenv and installing dependencies..."
 python3 -m venv "$REPO_DIR/venv"
 "$REPO_DIR/venv/bin/pip" install --quiet -r "$REPO_DIR/requirements.txt"
 
-echo "==> Installing systemd service..."
-for service in studybot studybot-mcp; do
-  SERVICE_FILE="/etc/systemd/system/${service}.service"
-  sudo cp "$REPO_DIR/deploy/${service}.service" "$SERVICE_FILE"
+for VAR in PGHOST PGUSER PGPASSWORD PGDATABASE; do
+  if [ ! -f "$REPO_DIR/.env" ] || ! grep -q "^${VAR}=" "$REPO_DIR/.env"; then
+    echo "ERROR: $REPO_DIR/.env must contain $VAR pointing at the" \
+         "PostgreSQL VM before running this script." >&2
+    exit 1
+  fi
+done
+
+echo "==> Running database migrations..."
+(cd "$REPO_DIR" && set -a && source .env && set +a && "$REPO_DIR/venv/bin/alembic" upgrade head)
+
+echo "==> Installing systemd services..."
+for SERVICE_FILE_NAME in studybot studybot-mcp; do
+  SERVICE_FILE="/etc/systemd/system/${SERVICE_FILE_NAME}.service"
+  sudo cp "$REPO_DIR/deploy/${SERVICE_FILE_NAME}.service" "$SERVICE_FILE"
   sudo sed -i "s|USER_PLACEHOLDER|$USER|g" "$SERVICE_FILE"
   sudo sed -i "s|PROJECT_DIR_PLACEHOLDER|$REPO_DIR|g" "$SERVICE_FILE"
 done
 
+echo "==> Enabling and starting services..."
 sudo systemctl daemon-reload
-sudo systemctl enable studybot
-sudo systemctl restart studybot
-
-if grep -q '^MCP_OAUTH_ISSUER_URL=.' "$REPO_DIR/.env" \
-  && grep -q '^MCP_OAUTH_RESOURCE_URL=.' "$REPO_DIR/.env" \
-  && grep -q '^STUDYBOT_WEB_URL=.' "$REPO_DIR/.env" \
-  && grep -q '^STUDYBOT_WEB_BOOTSTRAP_KEY=.' "$REPO_DIR/.env"; then
-  sudo systemctl enable studybot-mcp
-  sudo systemctl restart studybot-mcp
-else
-  sudo systemctl disable --now studybot-mcp || true
-  echo "MCP service installed but disabled: configure first-party OAuth values in .env first."
-fi
+sudo systemctl enable "$SERVICE_NAME" studybot-mcp
+sudo systemctl restart "$SERVICE_NAME" studybot-mcp
 
 echo ""
 echo "Done! Check status with: sudo systemctl status studybot studybot-mcp"
-echo "View bot logs with:      sudo journalctl -u studybot -f"
-echo "View MCP logs with:      sudo journalctl -u studybot-mcp -f"
+echo "View logs with:          sudo journalctl -u studybot -f    (or -u studybot-mcp)"

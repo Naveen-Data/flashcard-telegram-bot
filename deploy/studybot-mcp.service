@@ -1,6 +1,6 @@
 [Unit]
-Description=Study Bot — MCP server
-After=network-online.target studybot.service
+Description=Study Bot — MCP/web server
+After=network-online.target
 Wants=network-online.target
 
 [Service]

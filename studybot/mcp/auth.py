@@ -80,7 +80,7 @@ class DatabaseTokenVerifier(TokenVerifier):
             token=token,
             client_id=row["client_id"],
             scopes=scopes,
-            expires_at=int(datetime.fromisoformat(row["expires_at"]).timestamp()),
+            expires_at=int((row["expires_at"] if isinstance(row["expires_at"], datetime) else datetime.fromisoformat(row["expires_at"])).timestamp()),
             resource=row["resource"],
             subject=str(row["user_id"]),
         )
