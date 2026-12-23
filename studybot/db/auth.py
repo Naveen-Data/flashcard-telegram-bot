@@ -139,13 +139,14 @@ def list_oauth_clients(user_id: int) -> list[dict]:
     with get_connection() as conn:
         rows = conn.execute(text("""
             SELECT c.client_id,c.client_name,g.created_at,g.revoked_at,
-                   MAX(t.expires_at) AS expires_at
+                   MAX(t.expires_at) AS expires_at,
+                   COALESCE(BOOL_OR(t.expires_at > :now AND t.revoked_at IS NULL), FALSE) AS has_active_access
             FROM oauth_grants g JOIN oauth_clients c ON c.client_id=g.client_id
             LEFT JOIN oauth_access_tokens t ON t.user_id=g.user_id AND t.client_id=g.client_id
             WHERE g.user_id=:user_id
             GROUP BY c.client_id,c.client_name,g.created_at,g.revoked_at
             ORDER BY g.created_at DESC
-        """), {"user_id": user_id}).mappings()
+        """), {"user_id": user_id, "now": _now()}).mappings()
         return [dict(row) for row in rows]
 
 

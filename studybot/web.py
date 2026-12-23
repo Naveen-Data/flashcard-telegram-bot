@@ -388,6 +388,7 @@ def register(server, oauth_config=None) -> None:
             row["created_at"] = _iso(row["created_at"])
             row["expires_at"] = _iso(row["expires_at"])
             row["revoked_at"] = _iso(row["revoked_at"])
+            row["has_active_access"] = bool(row["has_active_access"])
         return JSONResponse(rows)
 
     @server.custom_route("/api/oauth/clients/{client_id}", methods=["DELETE"])
