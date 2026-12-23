@@ -33,7 +33,8 @@ def upgrade():
     CREATE TABLE oauth_grants (
         user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
-        scope TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ,
+        scope TEXT NOT NULL, access_lifetime_days INTEGER NOT NULL DEFAULT 7,
+        created_at TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ,
         PRIMARY KEY(user_id, client_id)
     );
     CREATE TABLE oauth_access_tokens (
