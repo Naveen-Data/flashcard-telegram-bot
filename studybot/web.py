@@ -324,6 +324,12 @@ def register(server, oauth_config=None) -> None:
         form = {key: values[0] for key, values in parse_qs((await request.body()).decode(), keep_blank_values=True).items()}
         grant_type, client_id = form.get("grant_type", ""), form.get("client_id", "")
         resource = form.get("resource", "")
+        try:
+            access_lifetime_days = int(form["access_lifetime_days"]) if form.get("access_lifetime_days") else None
+        except (TypeError, ValueError):
+            return oauth_response({"error": "invalid_request", "error_description": "Invalid access lifetime"}, 400)
+        if access_lifetime_days is not None and access_lifetime_days not in (7, 30, 90):
+            return oauth_response({"error": "invalid_request", "error_description": "Unsupported access lifetime"}, 400)
         if auth_db.get_oauth_client(client_id) is None:
             return oauth_response({"error": "invalid_client"}, 400)
         if resource != oauth_config.resource_url:
@@ -335,11 +341,11 @@ def register(server, oauth_config=None) -> None:
             if redeemed is None:
                 return oauth_response({"error": "invalid_grant"}, 400)
             try:
-                return oauth_response(auth_db.issue_tokens(redeemed["user_id"], client_id, resource, redeemed["scope"]))
+                return oauth_response(auth_db.issue_tokens(redeemed["user_id"], client_id, resource, redeemed["scope"], access_lifetime_days))
             except ValueError:
                 return oauth_response({"error": "invalid_grant"}, 400)
         if grant_type == "refresh_token":
-            tokens = auth_db.refresh_tokens(form.get("refresh_token", ""), client_id, resource, form.get("scope") or None)
+            tokens = auth_db.refresh_tokens(form.get("refresh_token", ""), client_id, resource, form.get("scope") or None, access_lifetime_days)
             return oauth_response(tokens if tokens else {"error": "invalid_grant"}, 200 if tokens else 400)
         return oauth_response({"error": "unsupported_grant_type"}, 400)
 
@@ -349,7 +355,7 @@ def register(server, oauth_config=None) -> None:
         if row is None:
             return JSONResponse({"error": "authorization request expired or unavailable"}, status_code=404)
         return JSONResponse({"client_name": row["client_name"], "scope": row["scope"].split(),
-                             "resource": row["resource"],
+                             "resource": row["resource"], "access_lifetimes": [7, 30, 90],
                              "redirect_host": urlsplit(row["redirect_uri"]).hostname or "unknown"})
 
     @server.custom_route("/api/oauth/requests/{request_id}/decision", methods=["POST"])
@@ -357,8 +363,15 @@ def register(server, oauth_config=None) -> None:
         body = await request.json()
         if not isinstance(body, dict):
             return JSONResponse({"error": "invalid decision"}, status_code=400)
+        try:
+            access_lifetime_days = int(body.get("access_lifetime_days", 7))
+            if access_lifetime_days not in (7, 30, 90):
+                raise ValueError
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "unsupported access lifetime"}, status_code=400)
         details = auth_db.decide_authorization_request(
             user_id(request), request.path_params["request_id"], body.get("approved") is True,
+            access_lifetime_days=access_lifetime_days,
         )
         if details is None:
             return JSONResponse({"error": "authorization request expired or already handled"}, status_code=409)
@@ -373,6 +386,8 @@ def register(server, oauth_config=None) -> None:
         rows = auth_db.list_oauth_clients(user_id(request))
         for row in rows:
             row["created_at"] = _iso(row["created_at"])
+            row["expires_at"] = _iso(row["expires_at"])
+            row["revoked_at"] = _iso(row["revoked_at"])
         return JSONResponse(rows)
 
     @server.custom_route("/api/oauth/clients/{client_id}", methods=["DELETE"])

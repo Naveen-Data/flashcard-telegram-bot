@@ -84,8 +84,9 @@ def authenticate_api_token(raw_token: str) -> int | None: return _authenticate(r
 
 # OAuth authorization records use the same users table and SQLAlchemy transaction
 # boundary as browser sessions and personal API tokens.
-OAUTH_ACCESS_TTL = timedelta(hours=1)
+OAUTH_ACCESS_TTL = timedelta(days=7)
 OAUTH_REFRESH_TTL = timedelta(days=30)
+OAUTH_ACCESS_TTLS = {days: timedelta(days=days) for days in (7, 30, 90)}
 OAUTH_REQUEST_TTL = timedelta(minutes=10)
 OAUTH_CODE_TTL = timedelta(minutes=5)
 
@@ -137,9 +138,13 @@ def touch_oauth_client(client_id: str) -> None:
 def list_oauth_clients(user_id: int) -> list[dict]:
     with get_connection() as conn:
         rows = conn.execute(text("""
-            SELECT c.client_id,c.client_name,g.created_at FROM oauth_grants g
-            JOIN oauth_clients c ON c.client_id=g.client_id
-            WHERE g.user_id=:user_id AND g.revoked_at IS NULL ORDER BY g.created_at DESC
+            SELECT c.client_id,c.client_name,g.created_at,g.revoked_at,
+                   MAX(t.expires_at) AS expires_at
+            FROM oauth_grants g JOIN oauth_clients c ON c.client_id=g.client_id
+            LEFT JOIN oauth_access_tokens t ON t.user_id=g.user_id AND t.client_id=g.client_id
+            WHERE g.user_id=:user_id
+            GROUP BY c.client_id,c.client_name,g.created_at,g.revoked_at
+            ORDER BY g.created_at DESC
         """), {"user_id": user_id}).mappings()
         return [dict(row) for row in rows]
 
@@ -183,7 +188,10 @@ def get_authorization_request(request_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def decide_authorization_request(user_id: int, request_id: str, approved: bool) -> dict | None:
+def decide_authorization_request(user_id: int, request_id: str, approved: bool,
+                                 access_lifetime_days: int = 7) -> dict | None:
+    if access_lifetime_days not in OAUTH_ACCESS_TTLS:
+        raise ValueError("unsupported access token lifetime")
     now, digest = _now(), _hash(request_id)
     with get_connection() as conn:
         row = conn.execute(text("""
@@ -200,10 +208,12 @@ def decide_authorization_request(user_id: int, request_id: str, approved: bool) 
         conn.execute(text("UPDATE oauth_access_tokens SET revoked_at=:now WHERE user_id=:u AND client_id=:c AND revoked_at IS NULL"), {"now": now, "u": user_id, "c": row["client_id"]})
         conn.execute(text("UPDATE oauth_refresh_tokens SET revoked_at=:now WHERE user_id=:u AND client_id=:c AND revoked_at IS NULL"), {"now": now, "u": user_id, "c": row["client_id"]})
         conn.execute(text("""
-            INSERT INTO oauth_grants(user_id,client_id,scope,created_at,revoked_at)
-            VALUES(:u,:c,:scope,:now,NULL)
-            ON CONFLICT(user_id,client_id) DO UPDATE SET scope=EXCLUDED.scope,created_at=EXCLUDED.created_at,revoked_at=NULL
-        """), {"u": user_id, "c": row["client_id"], "scope": row["scope"], "now": now})
+            INSERT INTO oauth_grants(user_id,client_id,scope,access_lifetime_days,created_at,revoked_at)
+            VALUES(:u,:c,:scope,:lifetime,:now,NULL)
+            ON CONFLICT(user_id,client_id) DO UPDATE SET scope=EXCLUDED.scope,
+              access_lifetime_days=EXCLUDED.access_lifetime_days,created_at=EXCLUDED.created_at,revoked_at=NULL
+        """), {"u": user_id, "c": row["client_id"], "scope": row["scope"],
+              "lifetime": access_lifetime_days, "now": now})
         code = _raw()
         conn.execute(text("""
             INSERT INTO oauth_authorization_codes
@@ -239,51 +249,62 @@ def redeem_authorization_code(code: str, client_id: str, redirect_uri: str, veri
         return {"user_id": int(row["user_id"]), "scope": row["scope"], "resource": row["resource"]}
 
 
-def issue_tokens(user_id: int, client_id: str, resource: str, scope: str) -> dict:
+def issue_tokens(user_id: int, client_id: str, resource: str, scope: str,
+                 access_lifetime_days: int | None = None) -> dict:
+    if access_lifetime_days is None:
+        access_lifetime_days = 7
+    access_ttl = OAUTH_ACCESS_TTLS.get(access_lifetime_days)
+    if access_ttl is None:
+        raise ValueError("unsupported access token lifetime")
     now, access = _now(), _raw()
     refresh = _raw() if "offline_access" in scope.split() else None
     with get_connection() as conn:
-        grant = conn.execute(text("SELECT scope FROM oauth_grants WHERE user_id=:u AND client_id=:c AND revoked_at IS NULL"), {"u": user_id, "c": client_id}).mappings().first()
+        grant = conn.execute(text("SELECT scope,access_lifetime_days FROM oauth_grants WHERE user_id=:u AND client_id=:c AND revoked_at IS NULL"), {"u": user_id, "c": client_id}).mappings().first()
         if grant is None or not set(scope.split()).issubset(set(grant["scope"].split())):
             raise ValueError("authorization grant is no longer active")
+        access_ttl = OAUTH_ACCESS_TTLS.get(grant["access_lifetime_days"], OAUTH_ACCESS_TTL)
         conn.execute(text("""
             INSERT INTO oauth_access_tokens(token_hash,user_id,client_id,resource,scope,created_at,expires_at)
             VALUES(:hash,:u,:c,:resource,:scope,:now,:expires)
         """), {"hash": _hash(access), "u": user_id, "c": client_id, "resource": resource, "scope": scope,
-              "now": now, "expires": now + OAUTH_ACCESS_TTL})
+              "now": now, "expires": now + access_ttl})
         if refresh:
             conn.execute(text("""
                 INSERT INTO oauth_refresh_tokens(token_hash,user_id,client_id,resource,scope,created_at,expires_at)
                 VALUES(:hash,:u,:c,:resource,:scope,:now,:expires)
             """), {"hash": _hash(refresh), "u": user_id, "c": client_id, "resource": resource, "scope": scope,
                   "now": now, "expires": now + OAUTH_REFRESH_TTL})
-    result = {"access_token": access, "token_type": "Bearer", "expires_in": int(OAUTH_ACCESS_TTL.total_seconds()), "scope": scope}
+    result = {"access_token": access, "token_type": "Bearer", "expires_in": int(access_ttl.total_seconds()), "scope": scope}
     if refresh:
         result["refresh_token"] = refresh
     return result
 
 
-def refresh_tokens(refresh_token: str, client_id: str, resource: str, requested_scope: str | None = None) -> dict | None:
+def refresh_tokens(refresh_token: str, client_id: str, resource: str, requested_scope: str | None = None,
+                   access_lifetime_days: int | None = None) -> dict | None:
+    if access_lifetime_days is not None and access_lifetime_days not in OAUTH_ACCESS_TTLS:
+        return None
     now, digest = _now(), _hash(refresh_token)
     access, next_refresh = _raw(), _raw()
     with get_connection() as conn:
         row = conn.execute(text("""
-            SELECT r.*,g.scope AS grant_scope FROM oauth_refresh_tokens r JOIN oauth_grants g
+            SELECT r.*,g.scope AS grant_scope,g.access_lifetime_days FROM oauth_refresh_tokens r JOIN oauth_grants g
               ON g.user_id=r.user_id AND g.client_id=r.client_id
             WHERE r.token_hash=:hash AND r.client_id=:client AND r.resource=:resource AND r.expires_at>:now
               AND r.revoked_at IS NULL AND g.revoked_at IS NULL FOR UPDATE OF r
         """), {"hash": digest, "client": client_id, "resource": resource, "now": now}).mappings().first()
         if row is None:
             return None
+        access_ttl = OAUTH_ACCESS_TTLS.get(access_lifetime_days or row["access_lifetime_days"], OAUTH_ACCESS_TTL)
         scope = requested_scope or row["scope"]
         if not set(scope.split()).issubset(set(row["scope"].split())) or not set(scope.split()).issubset(set(row["grant_scope"].split())):
             return None
         if conn.execute(text("UPDATE oauth_refresh_tokens SET revoked_at=:now WHERE token_hash=:hash AND revoked_at IS NULL"), {"now": now, "hash": digest}).rowcount != 1:
             return None
-        conn.execute(text("INSERT INTO oauth_access_tokens(token_hash,user_id,client_id,resource,scope,created_at,expires_at) VALUES(:hash,:u,:c,:resource,:scope,:now,:expires)"), {"hash": _hash(access), "u": row["user_id"], "c": client_id, "resource": resource, "scope": scope, "now": now, "expires": now + OAUTH_ACCESS_TTL})
+        conn.execute(text("INSERT INTO oauth_access_tokens(token_hash,user_id,client_id,resource,scope,created_at,expires_at) VALUES(:hash,:u,:c,:resource,:scope,:now,:expires)"), {"hash": _hash(access), "u": row["user_id"], "c": client_id, "resource": resource, "scope": scope, "now": now, "expires": now + access_ttl})
         if "offline_access" in scope.split():
             conn.execute(text("INSERT INTO oauth_refresh_tokens(token_hash,user_id,client_id,resource,scope,created_at,expires_at) VALUES(:hash,:u,:c,:resource,:scope,:now,:expires)"), {"hash": _hash(next_refresh), "u": row["user_id"], "c": client_id, "resource": resource, "scope": scope, "now": now, "expires": now + OAUTH_REFRESH_TTL})
-    result = {"access_token": access, "token_type": "Bearer", "expires_in": int(OAUTH_ACCESS_TTL.total_seconds()), "scope": scope}
+    result = {"access_token": access, "token_type": "Bearer", "expires_in": int(access_ttl.total_seconds()), "scope": scope}
     if "offline_access" in scope.split():
         result["refresh_token"] = next_refresh
     return result
