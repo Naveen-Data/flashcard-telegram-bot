@@ -195,13 +195,20 @@ def list_due_cards(user_id: int, tag: Optional[str] = None, topic: Optional[str]
         return [dict(r._mapping) for r in rows]
 
 
-def list_all_cards(user_id: int, tag: Optional[str] = None, topic: Optional[str] = None) -> list[dict]:
+def list_all_cards(
+    user_id: int, tag: Optional[str] = None, topic: Optional[str] = None, *,
+    limit: Optional[int] = None, offset: int = 0,
+) -> list[dict]:
     now = _now()
     params: dict = {"uid": user_id, "now": now}
     clause = _tag_topic_filter(tag, topic, params)
+    pagination = ""
+    if limit is not None:
+        pagination = " LIMIT :limit OFFSET :offset"
+        params.update(limit=limit, offset=offset)
     with get_connection() as conn:
         rows = conn.execute(
-            text(f"SELECT * FROM cards WHERE user_id=:uid AND {_ACTIVE}{clause} ORDER BY due_at"),
+            text(f"SELECT * FROM cards WHERE user_id=:uid AND {_ACTIVE}{clause} ORDER BY due_at, id{pagination}"),
             params,
         )
         return [dict(r._mapping) for r in rows]
@@ -298,16 +305,23 @@ def get_forecast(user_id: int, days: int = 7) -> list[tuple[str, int]]:
     return result
 
 
-def search_cards(user_id: int, keyword: str, topic: Optional[str] = None) -> list[dict]:
+def search_cards(
+    user_id: int, keyword: str, topic: Optional[str] = None, *,
+    limit: Optional[int] = None, offset: int = 0,
+) -> list[dict]:
     pattern = f"%{keyword}%"
     params: dict = {"uid": user_id, "p": pattern}
     topic_clause = ""
     if topic:
         topic_clause = " AND topic=:topic"
         params["topic"] = topic.strip().lower()
+    pagination = ""
+    if limit is not None:
+        pagination = " ORDER BY due_at, id LIMIT :limit OFFSET :offset"
+        params.update(limit=limit, offset=offset)
     with get_connection() as conn:
         rows = conn.execute(
-            text(f"SELECT * FROM cards WHERE user_id=:uid AND (question ILIKE :p OR answer ILIKE :p){topic_clause}"),
+            text(f"SELECT * FROM cards WHERE user_id=:uid AND (question ILIKE :p OR answer ILIKE :p){topic_clause}{pagination}"),
             params,
         )
         return [dict(r._mapping) for r in rows]
