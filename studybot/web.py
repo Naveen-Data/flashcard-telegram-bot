@@ -519,9 +519,10 @@ def register(server, oauth_config=None) -> None:
                     raise ImageError("Image exceeds 5 MiB")
                 data.extend(chunk)
             raster = await run_in_threadpool(normalize_image, bytes(data))
-            await run_in_threadpool(card_media.attach, user_id(request), card_id, raster,
-                                    request.query_params.get("placement", "answer"),
-                                    request.query_params.get("alt", ""))
+            uploaded_id = await run_in_threadpool(
+                card_media.attach, user_id(request), card_id, raster,
+                request.query_params.get("placement", "answer"), request.query_params.get("alt", ""),
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
@@ -529,7 +530,10 @@ def register(server, oauth_config=None) -> None:
         except Exception:
             logger.exception("Card image upload failed for card %s", card_id)
             return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
-        return JSONResponse(payload(user_id(request), card_id))
+        updated = payload(user_id(request), card_id)
+        if updated is None:
+            return JSONResponse({"error": "Card not found"}, status_code=404)
+        return JSONResponse({**updated, "uploaded_image_id": uploaded_id})
 
     @server.custom_route("/api/cards/{card_id}/images/{image_id}", methods=["GET", "PATCH", "DELETE"])
     async def card_image_item(request: Request) -> Response:

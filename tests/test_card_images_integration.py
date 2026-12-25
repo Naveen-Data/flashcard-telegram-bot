@@ -133,6 +133,7 @@ def test_multiple_images_and_ownership(setup_images):
     assert second.status_code == 200, second.text
     images = second.json()["images"]
     assert len(images) == 2
+    assert second.json()["uploaded_image_id"] == images[1]["id"]
     assert [i["placement"] for i in images] == ["question", "answer"]
     one, two = [i["url"] for i in images]
     assert s.client.get(one, headers=s.other_auth).status_code == 404
