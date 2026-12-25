@@ -61,20 +61,21 @@ async def send_next_card(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_
     text = f"📚 #{card_id} — {utils.clip(front, 500)}{tags_str}{bar}"
     keyboard = keyboards.due_keyboard(card_id)
 
-    if card.get("image_object_key") and card.get("image_placement") == "question":
-        try:
-            data = await asyncio.to_thread(card_media.read, user_id, card_id)
-            await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data),
-                                         caption=text, reply_markup=keyboard)
-            return
-        except Exception:
-            logger.exception("Could not send card image")
     if card.get("image_file_id"):
         await context.bot.send_photo(
             chat_id=chat_id, photo=card["image_file_id"], caption=text, reply_markup=keyboard,
         )
     else:
         await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
+    images = await asyncio.to_thread(card_media.list_for_cards, user_id, [card_id])
+    for image in images[card_id]:
+        if image["placement"] != "question":
+            continue
+        try:
+            data = await asyncio.to_thread(card_media.read, user_id, card_id, image["id"])
+            await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data))
+        except Exception:
+            logger.exception("Could not send question image")
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -113,9 +114,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     f"💡 {utils.clip(card['answer'], 800)}{tags_str}{notes_str}"
                 )
             await edit(text, reply_markup=keyboards.answer_keyboard(card_id))
-            if card.get("image_object_key") and card.get("image_placement") != "question":
+            images = await asyncio.to_thread(card_media.list_for_cards, user_id, [card_id])
+            for image in images[card_id]:
+                if image["placement"] != "answer":
+                    continue
                 try:
-                    data = await asyncio.to_thread(card_media.read, user_id, card_id)
+                    data = await asyncio.to_thread(card_media.read, user_id, card_id, image["id"])
                     await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data))
                 except Exception:
                     logger.exception("Could not send answer image")

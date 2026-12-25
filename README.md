@@ -419,10 +419,16 @@ Sequence diagrams, styling and other Mermaid syntax are rejected.
 }
 ```
 
+Each card supports up to 20 images. The web editor accepts multiple files and shows
+an X on each preview. Image changes save immediately. Existing stored images
+are migrated automatically. Deploy the backend migration before the updated UI.
+
 Use `attach_card_image` with `card_id`, `image_base64` (raw base64, no data URL
 prefix), optional `placement` and `alt` for PNG, JPEG or WebP files up to 5 MiB.
-The server validates and normalizes uploads to PNG. The agent must have access
-to the image bytes. `remove_card_image` removes the attachment. The web Browse
+The tool appends an image and returns its `image_id`. The server validates and
+normalizes uploads to PNG. The agent must have access
+to the image bytes. `remove_card_image` accepts an optional `image_id` and
+removes the first image when it is omitted. The web Browse
 editor also supports replacing, removing and updating image details.
 
 Object deletion is best-effort after database changes. Monitor storage errors
