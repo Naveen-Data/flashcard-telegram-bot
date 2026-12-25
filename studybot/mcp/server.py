@@ -9,6 +9,7 @@ from typing import Optional
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
 
 from studybot import db, card_media
@@ -487,10 +488,27 @@ class _RateLimit:
         await self.app(scope, receive, send)
 
 
+class _CompressReads:
+    """Compress large web reads without touching OAuth, MCP streams or image bytes."""
+
+    paths = {"/app", "/api/cards", "/api/due", "/api/topics", "/api/stats", "/api/notes"}
+
+    def __init__(self, app):
+        self.app = app
+        self.compressed = GZipMiddleware(app, minimum_size=1024, compresslevel=5)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] in self.paths:
+            await self.compressed(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
 def build_app(host: str = "127.0.0.1"):
     app = mcp_server.streamable_http_app(streamable_http_path="/mcp", host=host)
     app = _RequireAuth(app)
     app = _RateLimit(app)
+    app = _CompressReads(app)
     extra_origins = [o.strip() for o in os.environ.get("WEB_ALLOWED_ORIGINS", "").split(",") if o.strip()]
     return CORSMiddleware(
         app,

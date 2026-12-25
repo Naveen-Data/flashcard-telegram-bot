@@ -3,7 +3,7 @@ import logging
 
 from sqlalchemy import text
 from studybot import db
-from studybot.card_images import ImageError, delete_image, get_image, put_image
+from studybot.card_images import ImageError, delete_image, get_image, put_image, telegram_photo
 
 logger = logging.getLogger(__name__)
 MAX_IMAGES = 20
@@ -47,13 +47,13 @@ def _image(conn, card_id, image_id=None):
     return conn.execute(text(query + " ORDER BY id LIMIT 1"), params).mappings().first()
 
 
-def attach(user_id: int, card_id: int, png: bytes, placement: str = "answer",
+def attach(user_id: int, card_id: int, data: bytes, placement: str = "answer",
            alt: str = "", diagram: str | None = None, *, replace_first=False):
     if placement not in ("question", "answer") or not isinstance(alt, str) or len(alt) > 200:
         raise ImageError("Placement must be question or answer and alt text at most 200 characters")
     if db.get_card(user_id, card_id) is None:
         raise LookupError("Card not found")
-    key = put_image(png)
+    key = put_image(data)
     previous = None
     try:
         with db.get_connection() as conn:
@@ -100,6 +100,10 @@ def read(user_id: int, card_id: int, image_id=None) -> bytes:
     if image is None:
         raise LookupError("Image not found")
     return get_image(image["object_key"])
+
+
+def read_for_telegram(user_id: int, card_id: int, image_id: int) -> bytes:
+    return telegram_photo(read(user_id, card_id, image_id))
 
 
 def update_details(user_id: int, card_id: int, placement: str, alt: str, image_id=None):

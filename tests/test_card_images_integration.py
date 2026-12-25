@@ -53,7 +53,8 @@ def test_web_image_lifecycle(setup_images):
     assert response.json()["image"]["placement"] == "answer"
     assert s.client.get(url, headers=s.other_auth).status_code == 404
     image = s.client.get(url, headers=s.auth)
-    assert image.status_code == 200 and image.headers["content-type"] == "image/png"
+    assert image.status_code == 200 and image.headers["content-type"] == "image/webp"
+    assert "content-encoding" not in image.headers
     assert image.headers["cache-control"] == "private, no-store"
     assert s.client.patch(url, json={"placement": "question", "alt": "Flow"}, headers=s.auth).status_code == 200
     assert s.client.patch(url, json={"placement": "bad"}, headers=s.auth).status_code == 400
@@ -99,6 +100,7 @@ def test_mcp_and_telegram_images(setup_images):
     context = SimpleNamespace(chat_data={"review_queue": [card]}, bot=bot)
     asyncio.run(send_next_card(context, s.uid, 123))
     assert bot.send_photo.await_count == 2
+    assert all(call.kwargs["photo"].getvalue().startswith(b"\x89PNG") for call in bot.send_photo.await_args_list)
     bot.send_message.assert_awaited_once()
     assert call("remove_card_image", {"card_id": card, "image_id": attached["image_id"]})["image_removed"]
     assert len(s.objects) == 1
@@ -131,6 +133,7 @@ def test_multiple_images_and_ownership(setup_images):
     assert second.status_code == 200, second.text
     images = second.json()["images"]
     assert len(images) == 2
+    assert second.json()["uploaded_image_id"] == images[1]["id"]
     assert [i["placement"] for i in images] == ["question", "answer"]
     one, two = [i["url"] for i in images]
     assert s.client.get(one, headers=s.other_auth).status_code == 404
@@ -141,3 +144,47 @@ def test_multiple_images_and_ownership(setup_images):
     assert s.client.get(two, headers=s.auth).status_code == 200
     assert db.delete_card(s.uid, card)
     assert not s.objects
+
+
+
+def test_legacy_png_recompression_preserves_references_until_apply(setup_images, monkeypatch):
+    from scripts import optimize_card_images as optimizer
+    from studybot import card_media, db
+    from studybot.card_images import image_media_type
+
+    s = setup_images
+    card = db.add_card("Q", "A", s.uid)
+    image_id = card_media.attach(s.uid, card, s.png, "question", "Diagram")
+    old_key = next(iter(s.objects))
+
+    def put(data):
+        key = uuid.uuid4().hex + ".webp"
+        s.objects[key] = data
+        return key
+
+    monkeypatch.setattr(optimizer, "get_image", s.objects.__getitem__)
+    monkeypatch.setattr(optimizer, "put_image", put)
+    monkeypatch.setattr(optimizer, "get_connection", db.get_connection)
+    scanned, savings, _ = optimizer.optimize_batch(image_id - 1, 1, False)
+    assert scanned == 1 and savings > 0
+    assert list(s.objects) == [old_key]
+    assert s.client.get(f"/api/cards/{card}/images/{image_id}", headers=s.auth).headers["content-type"] == "image/png"
+
+    optimizer.optimize_batch(image_id - 1, 1, True)
+    image = card_media.list_for_cards(s.uid, [card])[card][0]
+    assert image["id"] == image_id and image["alt"] == "Diagram"
+    assert image["object_key"] != old_key and old_key in s.objects
+    assert image_media_type(s.objects[image["object_key"]]) == "image/webp"
+
+
+def test_gzip_card_list_is_negotiated(setup_images):
+    from studybot import db
+    s = setup_images
+    db.add_card("Q " * 1000, "Answer " * 100, s.uid)
+    compressed = s.client.get("/api/cards", headers={**s.auth, "Accept-Encoding": "gzip"})
+    plain = s.client.get("/api/cards", headers={**s.auth, "Accept-Encoding": "identity"})
+    assert compressed.headers["content-encoding"] == "gzip"
+    assert "accept-encoding" in compressed.headers["vary"].lower()
+    assert "content-encoding" not in plain.headers
+    assert compressed.json() == plain.json()
+    assert int(compressed.headers["content-length"]) < int(plain.headers["content-length"])
