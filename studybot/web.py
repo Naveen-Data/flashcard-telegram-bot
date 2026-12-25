@@ -5,6 +5,7 @@ TLS and proxies everything on this host to port 8811, so this costs no new
 systemd unit, port, firewall rule, or dependency.
 """
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -15,6 +16,8 @@ from studybot import db, card_media
 from studybot.card_images import ImageError, MAX_BYTES, normalize_image
 from studybot.db import auth as auth_db
 from studybot.review import apply_review, card_payload
+
+logger = logging.getLogger(__name__)
 
 INDEX = """<!doctype html>
 <html lang="en"><head>
@@ -451,6 +454,7 @@ def register(server, oauth_config=None) -> None:
         except LookupError:
             return JSONResponse({"error": "Card not found"}, status_code=404)
         except Exception:
+            logger.exception("Card image upload failed for card %s", card_id)
             return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
         return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
 
