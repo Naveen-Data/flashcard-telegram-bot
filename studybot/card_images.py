@@ -6,7 +6,7 @@ import re
 import uuid
 from functools import lru_cache
 
-from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError, features
 
 MAX_BYTES = 5 * 1024 * 1024
 MAX_PIXELS = 16_000_000
@@ -14,6 +14,59 @@ MAX_PIXELS = 16_000_000
 
 class ImageError(ValueError):
     pass
+
+
+def _encode(image: Image.Image, format: str, **options) -> bytes:
+    # Metadata is unnecessary for study cards. Clear it before either encoder runs.
+    image.info.clear()
+    output = io.BytesIO()
+    image.save(output, format, **options)
+    return output.getvalue()
+
+
+def _compact_raster(image: Image.Image) -> bytes:
+    png = _encode(image, "PNG")
+    if not features.check("webp"):
+        return png
+    webp = _encode(image, "WEBP", lossless=True, exact=True, method=4)
+    return webp if len(webp) < len(png) else png
+
+
+def smaller_webp(data: bytes) -> bytes | None:
+    """Losslessly convert a legacy PNG only when the object would shrink."""
+    if not features.check("webp"):
+        raise RuntimeError("Pillow was built without WebP support")
+    if image_media_type(data) != "image/png":
+        return None
+    with Image.open(io.BytesIO(data)) as image:
+        mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+        result = _encode(image.convert(mode), "WEBP", lossless=True, exact=True, method=4)
+    return result if len(result) < len(data) else None
+
+
+def image_media_type(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise ImageError("Unsupported stored image")
+
+
+def telegram_photo(data: bytes) -> bytes:
+    """Keep PNG compatibility for Telegram's sendPhoto path."""
+    if image_media_type(data) == "image/png":
+        return data
+    with Image.open(io.BytesIO(data)) as image:
+        return _fit_storage_limit(image, lambda raster: _encode(raster, "PNG"))
+
+
+def _fit_storage_limit(image, encode) -> bytes:
+    for _ in range(16):
+        output = encode(image)
+        if len(output) <= MAX_BYTES:
+            return output
+        image.thumbnail((max(1, int(image.width * .8)), max(1, int(image.height * .8))))
+    raise ImageError("Image could not be resized below 5 MiB")
 
 
 def normalize_image(data: bytes) -> bytes:
@@ -28,18 +81,11 @@ def normalize_image(data: bytes) -> bytes:
                 raise ImageError("Image dimensions exceed the limit")
             image.load()
             mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
-            image = image.convert(mode)
+            image = ImageOps.exif_transpose(image).convert(mode)
             image.thumbnail((4096, 4096))
             while image.width * image.height > MAX_PIXELS:
                 image.thumbnail((int(image.width * .9), int(image.height * .9)))
-            # Large photographic PNGs can exceed the storage limit after decoding.
-            for _ in range(16):
-                output = io.BytesIO()
-                image.save(output, format="PNG")
-                if output.tell() <= MAX_BYTES:
-                    return output.getvalue()
-                image.thumbnail((max(1, int(image.width * .8)), max(1, int(image.height * .8))))
-            raise ImageError("Image could not be resized below 5 MiB")
+            return _fit_storage_limit(image, _compact_raster)
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ImageError("Invalid image. Use PNG, JPEG or WebP") from exc
 
@@ -146,9 +192,7 @@ def render_flowchart(source: str) -> bytes:
                 line = candidate
         lines_out.append(line)
         draw.multiline_text((x + width / 2, y + height / 2), "\n".join(lines_out[:3]), font=font, fill="#172554", anchor="mm", align="center")
-    output = io.BytesIO()
-    canvas.save(output, "PNG")
-    return output.getvalue()
+    return _compact_raster(canvas)
 
 
 @lru_cache(maxsize=1)
@@ -172,8 +216,10 @@ def storage_client():
 
 def put_image(data: bytes) -> str:
     client, bucket = storage_client()
-    key = f"card-images/{uuid.uuid4().hex}.png"
-    client.put_object(Bucket=bucket, Key=key, Body=data, ContentType="image/png")
+    content_type = image_media_type(data)
+    extension = content_type.split("/", 1)[1]
+    key = f"card-images/{uuid.uuid4().hex}.{extension}"
+    client.put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
     return key
 
 

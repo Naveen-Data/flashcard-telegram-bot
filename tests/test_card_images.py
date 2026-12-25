@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 from PIL import Image
 
-from studybot.card_images import ImageError, MAX_BYTES, normalize_image, render_flowchart
+from studybot.card_images import ImageError, MAX_BYTES, normalize_image, render_flowchart, smaller_webp, telegram_photo
 from studybot import card_media
 from studybot.review import card_payload
 
@@ -19,7 +19,7 @@ def image_bytes(fmt="PNG"):
 def test_normalize_raster(fmt):
     data = normalize_image(image_bytes(fmt))
     with Image.open(io.BytesIO(data)) as image:
-        assert image.format == "PNG"
+        assert image.format in ("PNG", "WEBP")
         assert image.size == (32, 32)
 
 
@@ -32,7 +32,7 @@ def test_reject_invalid_upload(data):
 def test_render_flowchart():
     data = render_flowchart("flowchart TD\n A[Client] -->|request| B{Cache hit}\n B --> C[Database]")
     with Image.open(io.BytesIO(data)) as image:
-        assert image.format == "PNG"
+        assert image.format in ("PNG", "WEBP")
         assert image.width > 300
 
 
@@ -80,4 +80,21 @@ def test_large_decoded_photo_is_resized_below_storage_limit():
     normalized = normalize_image(source.getvalue())
     assert len(normalized) <= MAX_BYTES
     with Image.open(io.BytesIO(normalized)) as result:
-        assert result.width < 1800
+        assert 0 < result.width <= 1800
+
+
+
+def test_lossless_webp_candidate_preserves_pixels_and_alpha():
+    source = io.BytesIO()
+    original = Image.new("RGBA", (512, 256), (255, 0, 255, 0))
+    original.paste((11, 22, 33, 255), (20, 20, 80, 80))
+    original.save(source, "PNG")
+    optimized = smaller_webp(source.getvalue())
+    assert optimized is not None
+    assert len(optimized) < source.tell()
+    with Image.open(io.BytesIO(optimized)) as result:
+        assert result.format == "WEBP"
+        assert result.tobytes() == original.tobytes()
+    with Image.open(io.BytesIO(telegram_photo(optimized))) as result:
+        assert result.format == "PNG"
+        assert result.tobytes() == original.tobytes()

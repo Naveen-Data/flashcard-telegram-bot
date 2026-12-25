@@ -425,11 +425,23 @@ are migrated automatically. Deploy the backend migration before the updated UI.
 
 Use `attach_card_image` with `card_id`, `image_base64` (raw base64, no data URL
 prefix), optional `placement` and `alt` for PNG, JPEG or WebP files up to 5 MiB.
-The tool appends an image and returns its `image_id`. The server validates and
-normalizes uploads to PNG. The agent must have access
+The tool appends an image and returns its `image_id`. The server validates raster
+uploads and stores lossless WebP when it is smaller than PNG. Both formats are
+served to the browser with their correct media types, and Telegram still
+receives PNG. The agent must have access
 to the image bytes. `remove_card_image` accepts an optional `image_id` and
 removes the first image when it is omitted. The web Browse
 editor also supports replacing, removing and updating image details.
+
+Large web reads support gzip. Image, authentication, and MCP streaming
+responses keep their existing transport behavior.
+
+Existing PNG objects still work. To measure potential savings for a batch, run
+`python scripts/optimize_card_images.py` with the backend database and object
+storage settings. Add `--apply` to switch attachments to smaller WebP copies
+after deploying the new backend. The script prints the next `--after-id` cursor
+and the old and new keys for each changed attachment. Keep that output private
+with the backup. The script retains original PNG objects for rollback.
 
 Object deletion is best-effort after database changes. Monitor storage errors
 and periodically reconcile orphaned objects if cleanup fails. Back up the

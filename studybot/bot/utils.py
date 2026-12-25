@@ -7,6 +7,14 @@ TAG_RE = re.compile(r"#(\w+)")
 CLOZE_RE = re.compile(r"\{\{c\d+::(.*?)\}\}")
 
 
+def card_text_for_telegram(text: str) -> str:
+    marker = "<!-- studybot:markdown -->\n"
+    if not text.startswith(marker):
+        return text
+    # Telegram sends the actual attachments separately by placement.
+    return re.sub(r"!\[Card image\]\(studybot-image:\d+\)", "", text[len(marker):]).strip()
+
+
 def clip(text: str, limit: int = 300) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 

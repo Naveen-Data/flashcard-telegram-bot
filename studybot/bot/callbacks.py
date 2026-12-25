@@ -53,7 +53,7 @@ async def send_next_card(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_
     bar = f"\n{utils.progress_bar(reviewed, total)} {reviewed}/{total}" if total else ""
     tags_str = f"\n🏷 {card['tags']}" if card.get("tags") else ""
 
-    front = card["question"]
+    front = utils.card_text_for_telegram(card["question"])
     if card.get("card_type") == "cloze":
         front = utils.cloze_front(front)
 
@@ -72,7 +72,7 @@ async def send_next_card(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_
         if image["placement"] != "question":
             continue
         try:
-            data = await asyncio.to_thread(card_media.read, user_id, card_id, image["id"])
+            data = await asyncio.to_thread(card_media.read_for_telegram, user_id, card_id, image["id"])
             await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data))
         except Exception:
             logger.exception("Could not send question image")
@@ -106,12 +106,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             tags_str = f"\n🏷 {card['tags']}" if card.get("tags") else ""
             notes_str = f"\n\n📝 {utils.clip(card['notes'], 500)}" if card.get("notes") else ""
             if card.get("card_type") == "cloze":
-                filled = utils.cloze_back(card["question"])
+                filled = utils.cloze_back(utils.card_text_for_telegram(card["question"]))
                 text = f"📚 #{card_id} — {utils.clip(filled, 800)}{tags_str}{notes_str}"
             else:
                 text = (
-                    f"📚 #{card_id} — {utils.clip(card['question'], 500)}\n\n"
-                    f"💡 {utils.clip(card['answer'], 800)}{tags_str}{notes_str}"
+                    f"📚 #{card_id} — {utils.clip(utils.card_text_for_telegram(card['question']), 500)}\n\n"
+                    f"💡 {utils.clip(utils.card_text_for_telegram(card['answer']), 800)}{tags_str}{notes_str}"
                 )
             await edit(text, reply_markup=keyboards.answer_keyboard(card_id))
             images = await asyncio.to_thread(card_media.list_for_cards, user_id, [card_id])
@@ -119,7 +119,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if image["placement"] != "answer":
                     continue
                 try:
-                    data = await asyncio.to_thread(card_media.read, user_id, card_id, image["id"])
+                    data = await asyncio.to_thread(card_media.read_for_telegram, user_id, card_id, image["id"])
                     await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data))
                 except Exception:
                     logger.exception("Could not send answer image")

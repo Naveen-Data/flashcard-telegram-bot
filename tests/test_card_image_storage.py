@@ -1,7 +1,8 @@
 """Exercise the installed S3 SDK without contacting OCI."""
 import io
 
-from botocore.stub import Stubber
+from botocore.stub import ANY, Stubber
+from PIL import Image
 
 from studybot import card_images
 
@@ -17,10 +18,16 @@ def test_s3_image_round_trip(monkeypatch):
         client, bucket = card_images.storage_client()
         assert bucket == "test-bucket"
         with Stubber(client) as stub:
-            stub.add_response("put_object", {})
-            key = card_images.put_image(b"png bytes")
-            stub.add_response("get_object", {"Body": io.BytesIO(b"png bytes")})
-            assert card_images.get_image(key) == b"png bytes"
+            source = io.BytesIO()
+            Image.new("RGB", (32, 32), "red").save(source, "WEBP", lossless=True)
+            data = source.getvalue()
+            stub.add_response("put_object", {}, {
+                "Bucket": bucket, "Key": ANY, "Body": data, "ContentType": "image/webp"
+            })
+            key = card_images.put_image(data)
+            assert key.endswith(".webp")
+            stub.add_response("get_object", {"Body": io.BytesIO(data)})
+            assert card_images.get_image(key) == data
             stub.add_response("delete_object", {})
             card_images.delete_image(key)
             stub.assert_no_pending_responses()

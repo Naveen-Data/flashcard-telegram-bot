@@ -9,11 +9,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from studybot import db, card_media
-from studybot.card_images import ImageError, MAX_BYTES, normalize_image
+from studybot.card_images import ImageError, MAX_BYTES, image_media_type, normalize_image
 from studybot.db import auth as auth_db
 from studybot.review import apply_review, card_payload
 
@@ -447,18 +448,21 @@ def register(server, oauth_config=None) -> None:
         rows = db.list_topics(user_id(request))
         return JSONResponse([{"topic": t, "total": total, "due": due} for t, total, due in rows])
 
+    def private_image_response(data: bytes) -> Response:
+        return Response(data, media_type=image_media_type(data), headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"
+        })
+
     @server.custom_route("/api/cards/{card_id}/image", methods=["GET"])
     async def card_image_get(request: Request) -> Response:
         try:
             card_id = int(request.path_params["card_id"])
-            data = card_media.read(user_id(request), card_id)
+            data = await run_in_threadpool(card_media.read, user_id(request), card_id)
+            return private_image_response(data)
         except (ValueError, LookupError):
             return JSONResponse({"error": "Image not found"}, status_code=404)
         except Exception:
             return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
-        return Response(data, media_type="image/png", headers={
-            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"
-        })
 
     @server.custom_route("/api/cards/{card_id}/image", methods=["POST"])
     async def card_image_post(request: Request) -> Response:
@@ -469,10 +473,10 @@ def register(server, oauth_config=None) -> None:
                 if len(data) + len(chunk) > MAX_BYTES:
                     raise ImageError("Image exceeds 5 MiB")
                 data.extend(chunk)
-            png = normalize_image(bytes(data))
-            card_media.attach(user_id(request), card_id, png,
-                              request.query_params.get("placement", "answer"),
-                              request.query_params.get("alt", ""), replace_first=True)
+            raster = await run_in_threadpool(normalize_image, bytes(data))
+            await run_in_threadpool(card_media.attach, user_id(request), card_id, raster,
+                                    request.query_params.get("placement", "answer"),
+                                    request.query_params.get("alt", ""), replace_first=True)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
@@ -514,10 +518,10 @@ def register(server, oauth_config=None) -> None:
                 if len(data) + len(chunk) > MAX_BYTES:
                     raise ImageError("Image exceeds 5 MiB")
                 data.extend(chunk)
-            png = normalize_image(bytes(data))
-            card_media.attach(user_id(request), card_id, png,
-                              request.query_params.get("placement", "answer"),
-                              request.query_params.get("alt", ""))
+            raster = await run_in_threadpool(normalize_image, bytes(data))
+            await run_in_threadpool(card_media.attach, user_id(request), card_id, raster,
+                                    request.query_params.get("placement", "answer"),
+                                    request.query_params.get("alt", ""))
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
@@ -534,10 +538,8 @@ def register(server, oauth_config=None) -> None:
             image_id = int(request.path_params["image_id"])
             uid = user_id(request)
             if request.method == "GET":
-                data = card_media.read(uid, card_id, image_id)
-                return Response(data, media_type="image/png", headers={
-                    "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"
-                })
+                data = await run_in_threadpool(card_media.read, uid, card_id, image_id)
+                return private_image_response(data)
             if request.method == "DELETE":
                 card_media.remove(uid, card_id, image_id)
             else:
