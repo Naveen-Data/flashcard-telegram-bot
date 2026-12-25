@@ -379,6 +379,32 @@ async def _run_bot_checks():
 
 asyncio.run(_run_bot_checks())
 
+
+# --- paginated Browse results -------------------------------------------------
+
+page_uid, page_session = db.register_user(f"pages{suffix}", "correct-horse-3")
+page_client = TestClient(anon.app, base_url="http://127.0.0.1", headers={"Authorization": f"Bearer {page_session}"})
+page_ids = db.add_cards_bulk(
+    [{"question": f"Pagination example {i}", "answer": "answer"} for i in range(205)],
+    page_uid,
+)
+legacy = page_client.get("/api/cards").json()
+check("legacy card list remains a capped array", [card["id"] for card in legacy] == page_ids[:200])
+first = page_client.get("/api/cards?limit=200").json()
+last = page_client.get("/api/cards?limit=200&offset=200").json()
+check("paginated cards have stable ordering when due dates tie",
+      first["has_more"] and [card["id"] for card in first["cards"]] == page_ids[:200])
+check("second page returns cards beyond the old cap",
+      not last["has_more"] and [card["id"] for card in last["cards"]] == page_ids[200:])
+db.edit_card(page_uid, page_ids[-1], topic="pagination")
+filtered = page_client.get("/api/cards?q=example&topic=pagination&limit=1").json()
+check("card pagination honors search and topic together",
+      not filtered["has_more"] and [card["id"] for card in filtered["cards"]] == page_ids[-1:])
+check("invalid pagination is rejected", all(
+    page_client.get(f"/api/cards?{query}").status_code == 400
+    for query in ("limit=0", "limit=201", "offset=-1", "offset=invalid")
+))
+
 print()
 if failures:
     print(f"{len(failures)} FAILURE(S):")

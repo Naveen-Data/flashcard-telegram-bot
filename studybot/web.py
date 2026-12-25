@@ -423,8 +423,24 @@ def register(server, oauth_config=None) -> None:
         uid = user_id(request)
         term = request.query_params.get("q", "").strip()
         topic = request.query_params.get("topic", "").strip() or None
-        rows = db.search_cards(uid, term, topic=topic) if term else db.list_all_cards(uid, topic=topic)
-        return JSONResponse(payloads(uid, rows[:200]))
+        if "limit" not in request.query_params and "offset" not in request.query_params:
+            rows = db.search_cards(uid, term, topic=topic) if term else db.list_all_cards(uid, topic=topic)
+            return JSONResponse(payloads(uid, rows[:200]))
+
+        try:
+            limit = int(request.query_params.get("limit", "50"))
+            offset = int(request.query_params.get("offset", "0"))
+            if not 1 <= limit <= 200 or not 0 <= offset <= 2**63 - 1:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "Invalid card pagination. Use limit 1–200 and a non-negative offset."},
+                                status_code=400)
+
+        if term:
+            rows = db.search_cards(uid, term, topic=topic, limit=limit + 1, offset=offset)
+        else:
+            rows = db.list_all_cards(uid, topic=topic, limit=limit + 1, offset=offset)
+        return JSONResponse({"cards": payloads(uid, rows[:limit]), "has_more": len(rows) > limit})
 
     @server.custom_route("/api/topics", methods=["GET"])
     async def topics(request: Request) -> Response:
