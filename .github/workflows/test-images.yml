@@ -1,0 +1,40 @@
+name: Test backend
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [codex/flashcard-images]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: studytest
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: studytest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: studytest
+      PGPASSWORD: test
+      PGDATABASE: studytest
+      PGSSLMODE: disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt httpx
+      - run: alembic upgrade head
+      - run: python -m pytest -q tests/test_card_images.py tests/test_card_images_integration.py
+      - run: python tests/test_web.py

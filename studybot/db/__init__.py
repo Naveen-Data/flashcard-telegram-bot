@@ -1,4 +1,4 @@
-from studybot.db.connection import init_db
+from studybot.db.connection import init_db, get_connection
 from studybot.db.cards import (
     add_card,
     add_card_with_reverse,

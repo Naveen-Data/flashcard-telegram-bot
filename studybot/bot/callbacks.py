@@ -1,10 +1,12 @@
+import asyncio
+import io
 import logging
 from datetime import datetime
 
 from telegram import Update
 from telegram.ext import ContextTypes
 
-from studybot import db
+from studybot import db, card_media
 from studybot.bot import keyboards, utils
 from studybot.fsrs import LEECH_THRESHOLD
 from studybot.review import apply_review
@@ -59,6 +61,14 @@ async def send_next_card(context: ContextTypes.DEFAULT_TYPE, user_id: int, chat_
     text = f"📚 #{card_id} — {utils.clip(front, 500)}{tags_str}{bar}"
     keyboard = keyboards.due_keyboard(card_id)
 
+    if card.get("image_object_key") and card.get("image_placement") == "question":
+        try:
+            data = await asyncio.to_thread(card_media.read, user_id, card_id)
+            await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data),
+                                         caption=text, reply_markup=keyboard)
+            return
+        except Exception:
+            logger.exception("Could not send card image")
     if card.get("image_file_id"):
         await context.bot.send_photo(
             chat_id=chat_id, photo=card["image_file_id"], caption=text, reply_markup=keyboard,
@@ -103,6 +113,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     f"💡 {utils.clip(card['answer'], 800)}{tags_str}{notes_str}"
                 )
             await edit(text, reply_markup=keyboards.answer_keyboard(card_id))
+            if card.get("image_object_key") and card.get("image_placement") != "question":
+                try:
+                    data = await asyncio.to_thread(card_media.read, user_id, card_id)
+                    await context.bot.send_photo(chat_id=chat_id, photo=io.BytesIO(data))
+                except Exception:
+                    logger.exception("Could not send answer image")
 
         elif data.startswith("ans:"):
             _, quality_str, card_id_str = data.split(":")

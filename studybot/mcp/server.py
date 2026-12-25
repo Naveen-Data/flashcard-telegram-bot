@@ -1,3 +1,5 @@
+import base64
+import binascii
 import logging
 import os
 import time
@@ -9,7 +11,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 
-from studybot import db
+from studybot import db, card_media
+from studybot.card_images import ImageError, MAX_BYTES, normalize_image, render_flowchart
 from studybot.db import auth as auth_db
 from studybot.mcp.auth import DatabaseTokenVerifier, OAuthConfig, oauth_tool_meta
 
@@ -54,6 +57,7 @@ def _authed_user(ctx: Context) -> Optional[int]:
 @mcp_server.tool(meta=_OAUTH_TOOL_META)
 def add_card(
     question: str, answer: str, tags: str = "", topic: str = "", notes: str = "", reverse: bool = False,
+    diagram: str = "", image_placement: str = "answer", image_alt: str = "",
     ctx: Context = None,
 ) -> dict:
     """Add a single flashcard.
@@ -67,6 +71,9 @@ def add_card(
             inventing a near-duplicate topic name.
         notes: Optional extra context, shown only after the answer is revealed. Good for
             the "why" behind a fact without bloating the answer itself.
+        diagram: Optional Mermaid flowchart (TD, TB or LR; simple nodes and --> edges).
+        image_placement: "question" or "answer" (default, revealed with the answer).
+        image_alt: Accessible description of the diagram, up to 200 characters.
         reverse: If True, also create the mirror card (answer -> question), scheduled
             independently. Useful for term/definition pairs, wrong for one-way facts.
     """
@@ -76,13 +83,68 @@ def add_card(
     tags_val = tags.strip() or None
     topic_val = topic.strip() or None
     notes_val = notes.strip() or None
+    if diagram and reverse:
+        return {"error": "Create the diagram card separately from its reverse"}
+    if diagram:
+        try:
+            png = render_flowchart(diagram)
+            if image_placement not in ("question", "answer") or len(image_alt) > 200:
+                raise ImageError("Invalid image placement or alt text")
+        except ImageError as exc:
+            return {"error": str(exc)}
     if reverse:
         forward_id, reverse_id = db.add_card_with_reverse(
             question, answer, user_id, tags=tags_val, notes=notes_val, topic=topic_val
         )
         return {"ids": [forward_id, reverse_id], "count": 2, "reverse": True}
     card_id = db.add_card(question, answer, user_id, tags=tags_val, notes=notes_val, topic=topic_val)
+    if diagram:
+        try:
+            card_media.attach(user_id, card_id, png, image_placement, image_alt, diagram)
+        except Exception:
+            logger.exception("Could not attach diagram to new card")
+            db.delete_card(user_id, card_id)
+            return {"error": "Could not store diagram; card was not created"}
     return {"id": card_id, "question": question, "answer": answer, "tags": tags_val, "topic": topic_val}
+
+
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
+def attach_card_image(card_id: int, image_base64: str, placement: str = "answer",
+                      alt: str = "", ctx: Context = None) -> dict:
+    """Attach or replace a PNG, JPEG or WebP image on an owned card.
+
+    Supply base64-encoded file bytes without a data URL prefix. Maximum 5 MiB
+    decoded. Placement is question or answer. Alt describes the image.
+    """
+    uid = _authed_user(ctx)
+    if uid is None:
+        return _UNAUTHORIZED
+    try:
+        if len(image_base64) > ((MAX_BYTES + 2) // 3) * 4:
+            raise ImageError("Image exceeds 5 MiB")
+        data = normalize_image(base64.b64decode(image_base64, validate=True))
+        card_media.attach(uid, card_id, data, placement, alt)
+    except (ImageError, binascii.Error, ValueError) as exc:
+        return {"error": str(exc)}
+    except LookupError:
+        return {"error": "Card not found"}
+    except Exception:
+        logger.exception("Could not attach card image")
+        return {"error": "Image storage unavailable"}
+    return {"id": card_id, "image_attached": True, "placement": placement}
+
+
+@mcp_server.tool(meta=_OAUTH_TOOL_META)
+def remove_card_image(card_id: int, ctx: Context = None) -> dict:
+    """Remove the image from an owned card without changing its review history."""
+    uid = _authed_user(ctx)
+    if uid is None:
+        return _UNAUTHORIZED
+    try:
+        card_media.remove(uid, card_id)
+    except LookupError:
+        return {"error": "Card not found"}
+    return {"id": card_id, "image_removed": True}
 
 
 @mcp_server.tool(meta=_OAUTH_TOOL_META)

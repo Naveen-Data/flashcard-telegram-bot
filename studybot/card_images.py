@@ -1,0 +1,181 @@
+"""Private card images and a deliberately limited Mermaid flowchart renderer."""
+import io
+import math
+import os
+import re
+import uuid
+from functools import lru_cache
+
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+
+MAX_BYTES = 5 * 1024 * 1024
+MAX_PIXELS = 16_000_000
+
+
+class ImageError(ValueError):
+    pass
+
+
+def normalize_image(data: bytes) -> bytes:
+    """Decode and re-encode raster uploads; never serve untrusted SVG or metadata."""
+    if not data or len(data) > MAX_BYTES:
+        raise ImageError("Image must be between 1 byte and 5 MiB")
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format not in {"PNG", "JPEG", "WEBP"}:
+                raise ImageError("Only PNG, JPEG and WebP images are supported")
+            if image.width * image.height > MAX_PIXELS or max(image.size) > 4096:
+                raise ImageError("Image dimensions exceed the limit")
+            image.load()
+            output = io.BytesIO()
+            image.convert("RGBA").save(output, format="PNG")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ImageError("Invalid image") from exc
+    if output.tell() > MAX_BYTES:
+        raise ImageError("Normalized image exceeds 5 MiB")
+    return output.getvalue()
+
+
+def render_flowchart(source: str) -> bytes:
+    """Render flowchart/graph TD, TB or LR with simple nodes and --> edges.
+
+    Supports A[Label], A(Label), A{Label}, and -->|label|. Rejects other
+    syntax instead of silently producing an incomplete diagram.
+    """
+    if not isinstance(source, str) or len(source) > 4000:
+        raise ImageError("Diagram must be a string of at most 4000 characters")
+    lines = [s.strip() for s in re.split(r"[;\n]", source.strip()) if s.strip() and not s.strip().startswith("%%")]
+    if not lines or not re.fullmatch(r"(?:flowchart|graph)\s+(TD|TB|LR)", lines[0]):
+        raise ImageError("Use a flowchart or graph with TD, TB or LR direction")
+    horizontal = lines[0].endswith("LR")
+    nodes, edges = {}, []
+    node_pattern = re.compile(r"([A-Za-z][A-Za-z0-9_]*)(?:\[([^\]\n]+)\]|\(([^)\n]+)\)|\{([^}\n]+)\})?")
+
+    def node_at(line, pos):
+        match = node_pattern.match(line, pos)
+        if not match:
+            raise ImageError("Unsupported Mermaid node syntax")
+        name = match.group(1)
+        label = next((v for v in match.groups()[1:] if v is not None), None)
+        if label:
+            label = label.strip().strip('"')
+            if len(label) > 48:
+                raise ImageError("Node labels must be at most 48 characters")
+            nodes[name] = (label, "diamond" if match.group(4) else "box")
+        else:
+            nodes.setdefault(name, (name, "box"))
+        return name, match.end()
+
+    for line in lines[1:]:
+        current, pos = node_at(line, 0)
+        while pos < len(line):
+            arrow = re.match(r"\s*-->\s*(?:\|([^|\n]{1,32})\|\s*)?", line[pos:])
+            if not arrow:
+                raise ImageError("Only --> edges and optional |labels| are supported")
+            pos += arrow.end()
+            target, pos = node_at(line, pos)
+            edges.append((current, target, arrow.group(1) or ""))
+            current = target
+        if len(nodes) > 16 or len(edges) > 24:
+            raise ImageError("Diagram is limited to 16 nodes and 24 edges")
+    if not nodes:
+        raise ImageError("Diagram must contain nodes")
+
+    # Breadth-first ranks also handle cycles without hanging.
+    incoming = {b for _, b, _ in edges}
+    roots = [n for n in nodes if n not in incoming] or [next(iter(nodes))]
+    ranks = {n: 0 for n in roots}
+    queue = list(roots)
+    for n in queue:
+        for a, b, _ in edges:
+            if a == n and b not in ranks:
+                ranks[b] = ranks[n] + 1
+                queue.append(b)
+    for n in nodes:
+        if n not in ranks:
+            ranks[n] = max(ranks.values()) + 1
+    groups = [[n for n in nodes if ranks[n] == r] for r in range(max(ranks.values()) + 1)]
+    groups = [g for g in groups if g]
+    width, height = 184, 66
+    dx, dy = (260, 112) if horizontal else (220, 120)
+    cols, rows = (len(groups), max(map(len, groups))) if horizontal else (max(map(len, groups)), len(groups))
+    canvas = Image.new("RGB", (max(320, cols * dx + 40), max(150, rows * dy + 40)), "#f8fafc")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default(size=15)
+    positions = {}
+    for r, group in enumerate(groups):
+        for i, n in enumerate(group):
+            x, y = (r * dx + 24, i * dy + 24) if horizontal else (i * dx + 24, r * dy + 24)
+            positions[n] = (x, y)
+    for a, b, label in edges:
+        ax, ay = positions[a]
+        bx, by = positions[b]
+        if horizontal:
+            start, end = (ax + width, ay + height // 2), (bx, by + height // 2)
+        else:
+            start, end = (ax + width // 2, ay + height), (bx + width // 2, by)
+        draw.line([start, end], fill="#475569", width=3)
+        angle = math.atan2(end[1] - start[1], end[0] - start[0])
+        points = [end] + [(end[0] - 12 * math.cos(angle + t), end[1] - 12 * math.sin(angle + t)) for t in (-0.5, 0.5)]
+        draw.polygon(points, fill="#475569")
+        if label:
+            draw.text(((start[0] + end[0]) / 2 + 4, (start[1] + end[1]) / 2), label, font=font, fill="#334155")
+    for n, (x, y) in positions.items():
+        label, shape = nodes[n]
+        if shape == "diamond":
+            draw.polygon([(x + width // 2, y), (x + width, y + height // 2), (x + width // 2, y + height), (x, y + height // 2)], fill="#dbeafe", outline="#2563eb")
+        else:
+            draw.rounded_rectangle((x, y, x + width, y + height), radius=10, fill="#dbeafe", outline="#2563eb", width=2)
+        # The default bitmap font does not support all Unicode characters.
+        label = label.encode("latin-1", "replace").decode("latin-1")
+        words, lines_out, line = label.split(), [], ""
+        for word in words:
+            candidate = (line + " " + word).strip()
+            if draw.textlength(candidate, font=font) > 150 and line:
+                lines_out.append(line)
+                line = word
+            else:
+                line = candidate
+        lines_out.append(line)
+        draw.multiline_text((x + width / 2, y + height / 2), "\n".join(lines_out[:3]), font=font, fill="#172554", anchor="mm", align="center")
+    output = io.BytesIO()
+    canvas.save(output, "PNG")
+    return output.getvalue()
+
+
+@lru_cache(maxsize=1)
+def storage_client():
+    import boto3
+    from botocore.config import Config
+    endpoint = os.environ.get("CARD_IMAGE_S3_ENDPOINT")
+    bucket = os.environ.get("CARD_IMAGE_BUCKET")
+    if not endpoint or not bucket:
+        raise RuntimeError("Card image storage is not configured")
+    access = os.environ.get("CARD_IMAGE_ACCESS_KEY")
+    secret = os.environ.get("CARD_IMAGE_SECRET_KEY")
+    if bool(access) != bool(secret):
+        raise RuntimeError("Both card image storage credentials are required")
+    credentials = {"aws_access_key_id": access, "aws_secret_access_key": secret} if access else {}
+    return boto3.client(
+        "s3", **credentials, endpoint_url=endpoint, region_name=os.environ.get("CARD_IMAGE_REGION") or "us-east-1",
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    ), bucket
+
+
+def put_image(data: bytes) -> str:
+    client, bucket = storage_client()
+    key = f"card-images/{uuid.uuid4().hex}.png"
+    client.put_object(Bucket=bucket, Key=key, Body=data, ContentType="image/png")
+    return key
+
+
+def get_image(key: str) -> bytes:
+    client, bucket = storage_client()
+    response = client.get_object(Bucket=bucket, Key=key)
+    with response["Body"] as body:
+        return body.read()
+
+
+def delete_image(key: str) -> None:
+    client, bucket = storage_client()
+    client.delete_object(Bucket=bucket, Key=key)
