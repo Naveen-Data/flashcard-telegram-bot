@@ -1,0 +1,70 @@
+import io
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image
+
+from studybot.card_images import ImageError, MAX_BYTES, normalize_image, render_flowchart
+from studybot import card_media
+from studybot.review import card_payload
+
+
+def image_bytes(fmt="PNG"):
+    out = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(out, fmt)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
+def test_normalize_raster(fmt):
+    data = normalize_image(image_bytes(fmt))
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.format == "PNG"
+        assert image.size == (32, 32)
+
+
+@pytest.mark.parametrize("data", [b"", b"<svg/>", b"x" * (MAX_BYTES + 1)])
+def test_reject_invalid_upload(data):
+    with pytest.raises(ImageError):
+        normalize_image(data)
+
+
+def test_render_flowchart():
+    data = render_flowchart("flowchart TD\n A[Client] -->|request| B{Cache hit}\n B --> C[Database]")
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.format == "PNG"
+        assert image.width > 300
+
+
+@pytest.mark.parametrize("source", [
+    "sequenceDiagram\n A->>B: hello",
+    "flowchart TD\n A --> B:::style",
+    "flowchart TD\n A -- text --> B",
+    "flowchart TD\n " + "\n".join(f"N{i}" for i in range(17)),
+])
+def test_reject_unsupported_diagrams(source):
+    with pytest.raises(ImageError):
+        render_flowchart(source)
+
+
+def test_payload_does_not_expose_storage_key():
+    payload = card_payload({"id": 4, "question": "Q", "answer": "A",
+                            "image_object_key": "card-images/secret.png",
+                            "image_placement": "answer", "image_alt": "Flow"})
+    assert payload["image"]["url"] == "/api/cards/4/image"
+    assert payload["image"]["placement"] == "answer"
+    assert "card-images/" not in str(payload)
+
+
+def test_attach_checks_ownership_before_upload(monkeypatch):
+    monkeypatch.setattr(card_media.db, "get_card", lambda uid, cid: None)
+    upload = MagicMock()
+    monkeypatch.setattr(card_media, "put_image", upload)
+    with pytest.raises(LookupError):
+        card_media.attach(1, 2, image_bytes())
+    upload.assert_not_called()
+
+
+def test_attach_rejects_bad_placement():
+    with pytest.raises(ImageError):
+        card_media.attach(1, 2, image_bytes(), "elsewhere")

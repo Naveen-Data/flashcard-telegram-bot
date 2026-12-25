@@ -381,3 +381,52 @@ For a local MCP server, use an HTTPS tunnel and set `MCP_OAUTH_RESOURCE_URL` to 
 - Scheduling behaviour is tuned in `studybot/fsrs.py` (weights, retention floor, max interval) and `studybot/scheduling.py` (window, exam clamping)
 - The daily digest defaults to 1PM IST — `/setdigest HH:MM` to change it
 - Telegram messages route through Telegram's servers; that's how they sync across your devices
+
+### Card images
+
+Card images are private objects in an S3-compatible OCI Object Storage bucket.
+The database stores the object key and placement. Browser requests go through
+the authenticated backend. Existing Telegram photo cards continue to work.
+
+Configure these GitHub Actions repository variables for deployment:
+
+- `CARD_IMAGE_S3_ENDPOINT` — e.g. `https://<namespace>.compat.objectstorage.<region>.oraclecloud.com`
+- `CARD_IMAGE_BUCKET` — private bucket name
+- `CARD_IMAGE_REGION` — OCI region identifier
+
+Set repository secrets `CARD_IMAGE_ACCESS_KEY` and `CARD_IMAGE_SECRET_KEY` to
+OCI customer secret key credentials with read, write and delete access to the
+bucket. The deploy workflow writes these settings to the VM's protected
+environment file. For local development set the same variables in both
+backend service environments. Without storage configuration, ordinary cards
+still work and image uploads return a storage error.
+
+MCP `add_card` accepts an optional `diagram` and `image_placement`
+(`answer` by default or `question`), plus `image_alt`. The renderer supports
+a bounded Mermaid flowchart subset: `flowchart` or `graph` with TD, TB or LR,
+simple square/round/diamond nodes, and `-->` edges with optional
+`|label|`. Diagrams are limited to 16 nodes, 24 edges and 4,000 characters.
+Sequence diagrams, styling and other Mermaid syntax are rejected.
+
+```json
+{
+  "question": "How does cache-aside work?",
+  "answer": "Check the cache and query the database on a miss.",
+  "topic": "system-design",
+  "diagram": "flowchart TD\n App[Application] --> Cache[Cache]\n Cache -->|miss| DB[Database]",
+  "image_placement": "answer",
+  "image_alt": "Application checks cache before database"
+}
+```
+
+Use `attach_card_image` with `card_id`, `image_base64` (raw base64, no data URL
+prefix), optional `placement` and `alt` for PNG, JPEG or WebP files up to 5 MiB.
+The server validates and normalizes uploads to PNG. The agent must have access
+to the image bytes. `remove_card_image` removes the attachment. The web Browse
+editor also supports replacing, removing and updating image details.
+
+Object deletion is best-effort after database changes. Monitor storage errors
+and periodically reconcile orphaned objects if cleanup fails. Back up the
+bucket alongside PostgreSQL. The image integration tests use a fake object
+store and a disposable PostgreSQL database. Verify the OCI credentials and
+bucket access in the target environment before relying on uploads.

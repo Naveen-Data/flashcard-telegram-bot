@@ -38,6 +38,13 @@ def card_payload(card: dict) -> dict:
         "question": card["question"],
         "answer": card["answer"],
         "card_type": card.get("card_type"),
+        "image": ({
+            "url": f"/api/cards/{card['id']}/image",
+            "placement": card.get("image_placement") or "answer",
+            "version": card["image_object_key"].rsplit("/", 1)[-1],
+            "alt": card.get("image_alt") or "Card image",
+            "diagram": card.get("image_diagram"),
+        } if card.get("image_object_key") else None),
         "tags": card.get("tags") or "",
         "topic": card.get("topic") or "",
         "notes": card.get("notes") or "",
