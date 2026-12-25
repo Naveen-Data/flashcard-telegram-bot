@@ -261,6 +261,14 @@ def register(server, oauth_config=None) -> None:
         """Set by _RequireAuth in mcp/server.py before this handler ever runs."""
         return getattr(getattr(request, "state", None), "study_user_id", None)
 
+    def payloads(uid, cards):
+        images = card_media.list_for_cards(uid, [c["id"] for c in cards])
+        return [card_payload(c, images[c["id"]]) for c in cards]
+
+    def payload(uid, card_id):
+        card = db.get_card(uid, card_id)
+        return payloads(uid, [card])[0] if card else None
+
     def oauth_response(payload: dict, status_code: int = 200) -> Response:
         return JSONResponse(payload, status_code=status_code,
                             headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
@@ -408,7 +416,7 @@ def register(server, oauth_config=None) -> None:
     @server.custom_route("/api/due", methods=["GET"])
     async def due(request: Request) -> Response:
         topic = request.query_params.get("topic", "").strip() or None
-        return JSONResponse([card_payload(c) for c in db.list_due_cards(user_id(request), topic=topic)])
+        return JSONResponse(payloads(user_id(request), db.list_due_cards(user_id(request), topic=topic)))
 
     @server.custom_route("/api/cards", methods=["GET"])
     async def cards(request: Request) -> Response:
@@ -416,7 +424,7 @@ def register(server, oauth_config=None) -> None:
         term = request.query_params.get("q", "").strip()
         topic = request.query_params.get("topic", "").strip() or None
         rows = db.search_cards(uid, term, topic=topic) if term else db.list_all_cards(uid, topic=topic)
-        return JSONResponse([card_payload(c) for c in rows[:200]])
+        return JSONResponse(payloads(uid, rows[:200]))
 
     @server.custom_route("/api/topics", methods=["GET"])
     async def topics(request: Request) -> Response:
@@ -448,7 +456,7 @@ def register(server, oauth_config=None) -> None:
             png = normalize_image(bytes(data))
             card_media.attach(user_id(request), card_id, png,
                               request.query_params.get("placement", "answer"),
-                              request.query_params.get("alt", ""))
+                              request.query_params.get("alt", ""), replace_first=True)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
@@ -456,7 +464,7 @@ def register(server, oauth_config=None) -> None:
         except Exception:
             logger.exception("Card image upload failed for card %s", card_id)
             return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
-        return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
+        return JSONResponse(payload(user_id(request), card_id))
 
     @server.custom_route("/api/cards/{card_id}/image", methods=["PATCH"])
     async def card_image_patch(request: Request) -> Response:
@@ -470,7 +478,7 @@ def register(server, oauth_config=None) -> None:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except LookupError:
             return JSONResponse({"error": "Image not found"}, status_code=404)
-        return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
+        return JSONResponse(payload(user_id(request), card_id))
 
     @server.custom_route("/api/cards/{card_id}/image", methods=["DELETE"])
     async def card_image_delete(request: Request) -> Response:
@@ -479,7 +487,57 @@ def register(server, oauth_config=None) -> None:
             card_media.remove(user_id(request), card_id)
         except (ValueError, LookupError):
             return JSONResponse({"error": "Card not found"}, status_code=404)
-        return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
+        return JSONResponse(payload(user_id(request), card_id))
+
+    @server.custom_route("/api/cards/{card_id}/images", methods=["POST"])
+    async def add_card_image(request: Request) -> Response:
+        try:
+            card_id = int(request.path_params["card_id"])
+            data = bytearray()
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > MAX_BYTES:
+                    raise ImageError("Image exceeds 5 MiB")
+                data.extend(chunk)
+            png = normalize_image(bytes(data))
+            card_media.attach(user_id(request), card_id, png,
+                              request.query_params.get("placement", "answer"),
+                              request.query_params.get("alt", ""))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except LookupError:
+            return JSONResponse({"error": "Card not found"}, status_code=404)
+        except Exception:
+            logger.exception("Card image upload failed for card %s", card_id)
+            return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
+        return JSONResponse(payload(user_id(request), card_id))
+
+    @server.custom_route("/api/cards/{card_id}/images/{image_id}", methods=["GET", "PATCH", "DELETE"])
+    async def card_image_item(request: Request) -> Response:
+        try:
+            card_id = int(request.path_params["card_id"])
+            image_id = int(request.path_params["image_id"])
+            uid = user_id(request)
+            if request.method == "GET":
+                data = card_media.read(uid, card_id, image_id)
+                return Response(data, media_type="image/png", headers={
+                    "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"
+                })
+            if request.method == "DELETE":
+                card_media.remove(uid, card_id, image_id)
+            else:
+                body = await request.json()
+                if not isinstance(body, dict):
+                    raise ImageError("Invalid image details")
+                card_media.update_details(uid, card_id, body.get("placement", "answer"),
+                                          body.get("alt", ""), image_id)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except LookupError:
+            return JSONResponse({"error": "Image not found"}, status_code=404)
+        except Exception:
+            logger.exception("Card image operation failed")
+            return JSONResponse({"error": "Image storage unavailable"}, status_code=503)
+        return JSONResponse(payload(uid, card_id))
 
     @server.custom_route("/api/cards/{card_id}", methods=["PATCH"])
     async def edit_card_route(request: Request) -> Response:
@@ -495,7 +553,7 @@ def register(server, oauth_config=None) -> None:
         )
         if not ok:
             return JSONResponse({"error": "card not found"}, status_code=404)
-        return JSONResponse(card_payload(db.get_card(user_id(request), card_id)))
+        return JSONResponse(payload(user_id(request), card_id))
 
     @server.custom_route("/api/cards/{card_id}", methods=["DELETE"])
     async def delete_card_route(request: Request) -> Response:

@@ -89,15 +89,19 @@ def test_mcp_and_telegram_images(setup_images):
                               "diagram": "flowchart TD\n A[App] --> B[Cache]",
                               "image_placement": "question", "image_alt": "App to cache"})
     card = result["id"]
-    assert db.get_card(s.uid, card)["image_diagram"]
+    from studybot import card_media
+    assert card_media.list_for_cards(s.uid, [card])[card][0]["diagram"]
     assert call("attach_card_image", {"card_id": card, "image_base64": "invalid!"})["error"]
-    assert call("attach_card_image", {"card_id": card, "image_base64": base64.b64encode(s.png).decode(),
-                                      "placement": "question"})["image_attached"]
+    attached = call("attach_card_image", {"card_id": card, "image_base64": base64.b64encode(s.png).decode(),
+                                      "placement": "question"})
+    assert attached["image_attached"]
     bot = SimpleNamespace(send_photo=AsyncMock(), send_message=AsyncMock())
     context = SimpleNamespace(chat_data={"review_queue": [card]}, bot=bot)
     asyncio.run(send_next_card(context, s.uid, 123))
-    bot.send_photo.assert_awaited_once()
-    bot.send_message.assert_not_awaited()
+    assert bot.send_photo.await_count == 2
+    bot.send_message.assert_awaited_once()
+    assert call("remove_card_image", {"card_id": card, "image_id": attached["image_id"]})["image_removed"]
+    assert len(s.objects) == 1
     assert call("remove_card_image", {"card_id": card})["image_removed"]
     assert not s.objects
     assert db.delete_card(s.uid, card)
@@ -114,3 +118,26 @@ def test_failed_storage_rolls_back_new_card(setup_images, monkeypatch):
     result = server.add_card("unique failed image", "A", diagram="flowchart TD\n A --> B")
     assert "error" in result
     assert not db.search_cards(s.uid, "unique failed image")
+
+
+def test_multiple_images_and_ownership(setup_images):
+    from studybot import db
+    s = setup_images
+    card = db.add_card("Q", "A", s.uid)
+    base = f"/api/cards/{card}/images"
+    first = s.client.post(base + "?placement=question", content=s.png, headers=s.auth)
+    assert first.status_code == 200, first.text
+    second = s.client.post(base + "?placement=answer", content=s.png, headers=s.auth)
+    assert second.status_code == 200, second.text
+    images = second.json()["images"]
+    assert len(images) == 2
+    assert [i["placement"] for i in images] == ["question", "answer"]
+    one, two = [i["url"] for i in images]
+    assert s.client.get(one, headers=s.other_auth).status_code == 404
+    assert s.client.delete(one, headers=s.other_auth).status_code == 404
+    assert s.client.patch(two, headers=s.auth, json={"placement": "question", "alt": "Second"}).status_code == 200
+    remaining = s.client.delete(one, headers=s.auth)
+    assert len(remaining.json()["images"]) == 1
+    assert s.client.get(two, headers=s.auth).status_code == 200
+    assert db.delete_card(s.uid, card)
+    assert not s.objects

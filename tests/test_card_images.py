@@ -48,11 +48,11 @@ def test_reject_unsupported_diagrams(source):
 
 
 def test_payload_does_not_expose_storage_key():
-    payload = card_payload({"id": 4, "question": "Q", "answer": "A",
-                            "image_object_key": "card-images/secret.png",
-                            "image_placement": "answer", "image_alt": "Flow"})
-    assert payload["image"]["url"] == "/api/cards/4/image"
-    assert payload["image"]["placement"] == "answer"
+    payload = card_payload({"id": 4, "question": "Q", "answer": "A"}, [
+        {"id": 7, "object_key": "card-images/secret.png", "placement": "answer", "alt": "Flow"}
+    ])
+    assert payload["images"][0]["url"] == "/api/cards/4/images/7"
+    assert payload["images"][0]["placement"] == "answer"
     assert "card-images/" not in str(payload)
 
 
@@ -68,3 +68,16 @@ def test_attach_checks_ownership_before_upload(monkeypatch):
 def test_attach_rejects_bad_placement():
     with pytest.raises(ImageError):
         card_media.attach(1, 2, image_bytes(), "elsewhere")
+
+
+def test_large_decoded_photo_is_resized_below_storage_limit():
+    import random
+    pixels = random.Random(42).randbytes(1800 * 1800 * 3)
+    image = Image.frombytes("RGB", (1800, 1800), pixels)
+    source = io.BytesIO()
+    image.save(source, "JPEG", quality=45)
+    assert source.tell() < MAX_BYTES
+    normalized = normalize_image(source.getvalue())
+    assert len(normalized) <= MAX_BYTES
+    with Image.open(io.BytesIO(normalized)) as result:
+        assert result.width < 1800

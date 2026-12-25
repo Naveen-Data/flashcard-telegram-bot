@@ -111,7 +111,7 @@ def add_card(
 @mcp_server.tool(meta=_OAUTH_TOOL_META)
 def attach_card_image(card_id: int, image_base64: str, placement: str = "answer",
                       alt: str = "", ctx: Context = None) -> dict:
-    """Attach or replace a PNG, JPEG or WebP image on an owned card.
+    """Append a PNG, JPEG or WebP image to an owned card.
 
     Supply base64-encoded file bytes without a data URL prefix. Maximum 5 MiB
     decoded. Placement is question or answer. Alt describes the image.
@@ -123,7 +123,7 @@ def attach_card_image(card_id: int, image_base64: str, placement: str = "answer"
         if len(image_base64) > ((MAX_BYTES + 2) // 3) * 4:
             raise ImageError("Image exceeds 5 MiB")
         data = normalize_image(base64.b64decode(image_base64, validate=True))
-        card_media.attach(uid, card_id, data, placement, alt)
+        image_id = card_media.attach(uid, card_id, data, placement, alt)
     except (ImageError, binascii.Error, ValueError) as exc:
         return {"error": str(exc)}
     except LookupError:
@@ -131,17 +131,17 @@ def attach_card_image(card_id: int, image_base64: str, placement: str = "answer"
     except Exception:
         logger.exception("Could not attach card image")
         return {"error": "Image storage unavailable"}
-    return {"id": card_id, "image_attached": True, "placement": placement}
+    return {"id": card_id, "image_id": image_id, "image_attached": True, "placement": placement}
 
 
 @mcp_server.tool(meta=_OAUTH_TOOL_META)
-def remove_card_image(card_id: int, ctx: Context = None) -> dict:
-    """Remove the image from an owned card without changing its review history."""
+def remove_card_image(card_id: int, image_id: Optional[int] = None, ctx: Context = None) -> dict:
+    """Remove one image from an owned card. Defaults to the first image if no ID is given."""
     uid = _authed_user(ctx)
     if uid is None:
         return _UNAUTHORIZED
     try:
-        card_media.remove(uid, card_id)
+        card_media.remove(uid, card_id, image_id)
     except LookupError:
         return {"error": "Card not found"}
     return {"id": card_id, "image_removed": True}
@@ -260,6 +260,9 @@ def get_card_history(card_id: int, ctx: Context = None) -> dict:
     card = db.get_card(user_id, card_id)
     if card is None:
         return {"error": f"Card #{card_id} not found."}
+    images = card_media.list_for_cards(user_id, [card_id])[card_id]
+    card["images"] = [{"id": i["id"], "placement": i["placement"], "alt": i["alt"],
+                       "diagram": i["diagram"]} for i in images]
     return {"card": card, "history": db.get_card_history(user_id, card_id, limit=20)}
 
 

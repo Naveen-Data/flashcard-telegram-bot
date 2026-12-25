@@ -24,29 +24,34 @@ def apply_review(user_id: int, card_id: int, quality: int) -> Optional[dict]:
     return updated
 
 
-def card_payload(card: dict) -> dict:
+def card_payload(card: dict, images=None) -> dict:
     """Card as the web client wants it — cloze already rendered both ways."""
     if card.get("card_type") == "cloze":
         front, back = utils.cloze_front(card["question"]), utils.cloze_back(card["question"])
     else:
         front, back = card["question"], card["answer"]
     due_at = card.get("due_at")
-    return {
+    payload = {
         "id": card["id"],
         "front": front,
         "back": back,
         "question": card["question"],
         "answer": card["answer"],
         "card_type": card.get("card_type"),
-        "image": ({
-            "url": f"/api/cards/{card['id']}/image",
-            "placement": card.get("image_placement") or "answer",
-            "version": card["image_object_key"].rsplit("/", 1)[-1],
-            "alt": card.get("image_alt") or "Card image",
-            "diagram": card.get("image_diagram"),
-        } if card.get("image_object_key") else None),
+        "images": [{
+            "id": image["id"],
+            "url": f"/api/cards/{card['id']}/images/{image['id']}",
+            "version": image["object_key"].rsplit("/", 1)[-1],
+            "placement": image["placement"],
+            "alt": image.get("alt") or "Card image",
+            "diagram": image.get("diagram"),
+        } for image in (images or [])],
         "tags": card.get("tags") or "",
         "topic": card.get("topic") or "",
         "notes": card.get("notes") or "",
         "due_at": due_at.isoformat() if due_at else None,
     }
+    # Keep the old single-image response for older web clients during rollout.
+    payload["image"] = ({**payload["images"][0], "url": f"/api/cards/{card['id']}/image"}
+                        if payload["images"] else None)
+    return payload

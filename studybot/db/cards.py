@@ -126,16 +126,21 @@ def edit_card(
 
 def delete_card(user_id: int, card_id: int) -> bool:
     with get_connection() as conn:
-        row = conn.execute(text("SELECT image_object_key FROM cards WHERE id=:id AND user_id=:uid FOR UPDATE"),
-                           {"id": card_id, "uid": user_id}).first()
+        conn.execute(text("SELECT id FROM cards WHERE id=:id AND user_id=:uid FOR UPDATE"),
+                     {"id": card_id, "uid": user_id}).first()
+        rows = conn.execute(text(
+            "SELECT i.object_key FROM card_images i JOIN cards c ON c.id=i.card_id "
+            "WHERE c.id=:id AND c.user_id=:uid"
+        ), {"id": card_id, "uid": user_id}).all()
         conn.execute(text("DELETE FROM review_log WHERE card_id=:id AND user_id=:uid"),
                      {"id": card_id, "uid": user_id})
         result = conn.execute(text("DELETE FROM cards WHERE id=:id AND user_id=:uid"),
                                {"id": card_id, "uid": user_id})
         deleted = result.rowcount > 0
-    if deleted and row and row[0]:
+    if deleted:
         from studybot.card_media import discard
-        discard(row[0])
+        for row in rows:
+            discard(row[0])
     return deleted
 
 

@@ -24,16 +24,24 @@ def normalize_image(data: bytes) -> bytes:
         with Image.open(io.BytesIO(data)) as image:
             if image.format not in {"PNG", "JPEG", "WEBP"}:
                 raise ImageError("Only PNG, JPEG and WebP images are supported")
-            if image.width * image.height > MAX_PIXELS or max(image.size) > 4096:
+            if image.width * image.height > 40_000_000 or max(image.size) > 12000:
                 raise ImageError("Image dimensions exceed the limit")
             image.load()
-            output = io.BytesIO()
-            image.convert("RGBA").save(output, format="PNG")
+            mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+            image = image.convert(mode)
+            image.thumbnail((4096, 4096))
+            while image.width * image.height > MAX_PIXELS:
+                image.thumbnail((int(image.width * .9), int(image.height * .9)))
+            # Large photographic PNGs can exceed the storage limit after decoding.
+            for _ in range(16):
+                output = io.BytesIO()
+                image.save(output, format="PNG")
+                if output.tell() <= MAX_BYTES:
+                    return output.getvalue()
+                image.thumbnail((max(1, int(image.width * .8)), max(1, int(image.height * .8))))
+            raise ImageError("Image could not be resized below 5 MiB")
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
-        raise ImageError("Invalid image") from exc
-    if output.tell() > MAX_BYTES:
-        raise ImageError("Normalized image exceeds 5 MiB")
-    return output.getvalue()
+        raise ImageError("Invalid image. Use PNG, JPEG or WebP") from exc
 
 
 def render_flowchart(source: str) -> bytes:
